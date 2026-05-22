@@ -64,6 +64,18 @@ python install.py --mirror tsinghua   # 国内用清华镜像装 pip 包
 
 ---
 
+## cc-switch 用户额外步骤
+
+如果你用 [cc-switch](https://github.com/farion1231/cc-switch) 管理 Claude / Codex provider，install.py 写入 `~/.claude.json` 后，cc-switch 不会自动同步，需要手动导入一次：
+
+1. 跑完 `python install.py` 后，打开 cc-switch
+2. 进入 **MCP 管理** → 点击 **导入**（从 `~/.claude.json` 扫描）
+3. 在列表里勾选 `image-generation-tool`，确认入库
+
+之后切换 provider 时这个 MCP 都会被保留。如果跳过这一步，cc-switch 后续重写 `~/.claude.json` 时可能把 install.py 写入的条目覆盖掉，导致 Claude Code 启动时报 `MCP client failed to start`。
+
+---
+
 ## 配置文件
 
 安装后会在仓库根目录生成 `config.json`，支持多 provider 切换：
