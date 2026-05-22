@@ -29,7 +29,7 @@ def _normalized_image_bytes_sync(raw: bytes, requested_size: str, mode: str) -> 
         from PIL import Image, ImageOps  # type: ignore[import-not-found]
     except ImportError as e:
         raise ImageSaveError(
-            "Grok 精确尺寸后处理需要 Pillow。请重新运行 install.py，或设置 MICU_GROK_SIZE_MODE=backend 关闭后处理。"
+            "Grok 精确尺寸后处理需要 Pillow。请重新运行 install.py，或设置 MICU_GROK_SIZE_MODE=backend 关闭后处理（环境变量名保持向后兼容）。"
         ) from e
 
     tw, th = target

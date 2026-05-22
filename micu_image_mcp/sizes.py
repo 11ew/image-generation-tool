@@ -48,7 +48,7 @@ def _validate_size(size: str | None, *, allow_none: bool = True) -> tuple[str | 
       - None 允许（image_generate 走 prompt 推断兜底）
       - 必须形如 "WxH"，W/H 都为正整数
       - W/H 都在 [256, 4096]
-      - W/H 必须是 8 的倍数（米醋实测约束）
+      - W/H 必须是 8 的倍数（实测约束）
     """
     if size is None:
         if allow_none:
@@ -68,12 +68,12 @@ def _validate_size(size: str | None, *, allow_none: bool = True) -> tuple[str | 
     if w > MAX_SIZE_EDGE or h > MAX_SIZE_EDGE:
         return None, f"size 边长太大（最大 {MAX_SIZE_EDGE}），收到 {size}"
     if w % SIZE_ALIGNMENT != 0 or h % SIZE_ALIGNMENT != 0:
-        return None, f"size W/H 必须是 {SIZE_ALIGNMENT} 的倍数（米醋代理约束），收到 {size}"
+        return None, f"size W/H 必须是 {SIZE_ALIGNMENT} 的倍数（代理约束），收到 {size}"
     return f"{w}x{h}", None
 
 
 def _validate_grok_size(size: str | None, *, allow_none: bool = True) -> tuple[str | None, str | None]:
-    """Grok 路径只做格式校验，不套用 MICU 的 8 倍数和 4K 约束。"""
+    """Grok 路径只做格式校验，不套用 image2 的 8 倍数和 4K 约束。"""
     if size is None:
         if allow_none:
             return None, None
@@ -102,9 +102,9 @@ def _validate_n(n: int) -> str | None:
 
 
 def _round_to_alignment(n: int) -> int:
-    """米醋代理实测 W/H 接受 8 的倍数（1080/720 等通过）。
+    """代理实测 W/H 接受 8 的倍数（1080/720 等通过）。
 
-    OpenAI 官方文档说 16 倍数，但米醋代理更宽容；用 8 对齐既兼容常见视频尺寸（1920x1080 / 720）
+    OpenAI 官方文档说 16 倍数，但代理更宽容；用 8 对齐既兼容常见视频尺寸（1920x1080 / 720）
     又不会过度修正用户意图（不会把 1080 改成 1088）。
     """
     return max(16, round(n / 8) * 8)

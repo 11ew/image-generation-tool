@@ -19,7 +19,7 @@ def _is_grok_model(model: str | None) -> bool:
 
 
 def _reject_4k_with_reference(size: str, tool: str) -> str | None:
-    """≥4K image_edit / image_multi_reference 在米醋后端稳定 > 120s，撞 CF Proxy Read Timeout (524)；入口直接拒。
+    """≥4K image_edit / image_multi_reference 在后端稳定 > 120s，撞 CF Proxy Read Timeout (524)；入口直接拒。
 
     image_generate 4K 是无参考的纯文生图，~50-80s 能过，不在此拦截范围。
     """
@@ -68,10 +68,10 @@ def _size_note(requested: str, actual: tuple[int, int] | None) -> str | None:
     if rmp <= 2.25 and 1.3 <= amp <= 1.8:
         if rmp <= 1.57:
             return (
-                f"ℹ 实际 {aw}×{ah} ({amp:.2f}MP) > 请求 {rw}×{rh} ({rmp:.2f}MP)：米醋对 ≤2.25MP 的请求等比放大到 ~1.57MP（福利档）。"
+                f"ℹ 实际 {aw}×{ah} ({amp:.2f}MP) > 请求 {rw}×{rh} ({rmp:.2f}MP)：后端对 ≤2.25MP 的请求等比放大到 ~1.57MP（福利档）。"
             )
         return (
-            f"⚠ 实际 {aw}×{ah} ({amp:.2f}MP) < 请求 {rw}×{rh} ({rmp:.2f}MP)：米醋对 ≤2.25MP 的请求统一压到 ~1.57MP（福利档降级）。"
+            f"⚠ 实际 {aw}×{ah} ({amp:.2f}MP) < 请求 {rw}×{rh} ({rmp:.2f}MP)：后端对 ≤2.25MP 的请求统一压到 ~1.57MP（福利档降级）。"
             f"想拿到真分辨率请改用 ≥4MP 的 size（如 2048×1152、1152×2048、2048×2048、3840×2160）。"
         )
     return (

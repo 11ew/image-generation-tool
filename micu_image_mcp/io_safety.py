@@ -49,7 +49,7 @@ def _resolve_save_dir(save_dir: str | None) -> tuple[Path | None, str | None]:
     except (ValueError, OSError):
         return None, (
             f"save_dir 必须在安全根目录 {_SAVE_ROOT} 之下；收到 {save_dir!r}。"
-            f"留空让 MCP 用默认目录，或先把 MICU_SAVE_DIR_ROOT 改到你想要的位置。"
+            f"留空让 MCP 用默认目录，或先把 IMAGE_API_SAVE_DIR_ROOT / MICU_SAVE_DIR_ROOT 改到你想要的位置。"
         )
     return resolved, None
 

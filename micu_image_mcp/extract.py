@@ -27,7 +27,7 @@ def _error_detail(text: str) -> str:
 
 
 def _extract_image_payload(resp: dict | str) -> tuple[str | None, str | None]:
-    """从米醋响应里提取 (b64, url)；二者至少有一个。"""
+    """从响应里提取 (b64, url)；二者至少有一个。"""
     if isinstance(resp, str):
         return None, None
     # /v1/images/generations & /v1/images/edits 标准格式

@@ -155,7 +155,7 @@ async def image_generate(
       - 用户提到"高清/4K/海报/壁纸" → "3840x2160"（横）或 "2160x3840"（竖），自动用 pro。
       - 用户提到"FullHD/1080p/横屏视频封面" → "2048x1152"（横）或 "1152x2048"（竖），跨过 2.25MP 阈值。
       - **pro 与非 pro 价格一致** —— 想要真分辨率请直接拉高 size，1920×1080 这种 ≤2.25MP 的会被压成 ~1.57MP。
-      - W 与 H 必须都是 8 的倍数（米醋实测约束；OpenAI 官方要 16，米醋更宽容）。
+      - W 与 H 必须都是 8 的倍数（实测约束；OpenAI 官方要 16，代理 8 倍数即可）。
       - ≤2.25MP 的请求都被代理压到 ~1.57MP；要真实分辨率必须 ≥4MP（即 2048² 或更大）。
 
     [PROMPT 写法建议]
@@ -165,7 +165,7 @@ async def image_generate(
     Args:
         prompt: 图像描述。1-2000 字符。例："A minimalist sushi mascot logo, soft pastel palette".
         size: "WxH" 字符串或 None。**留 None 让 MCP 从 prompt 推**（弱 LLM 兜底用）；
-              强 LLM 已知偏好时**直接显式传**更准。W 和 H 都必须是 8 的倍数（米醋约束）。常用：
+              强 LLM 已知偏好时**直接显式传**更准。W 和 H 都必须是 8 的倍数（代理约束）。常用：
               "1024x1024" "1280x720" "1024x1536" "1536x1024" "720x1280"        ← 1K 档（被压到 1.57MP）
               "1920x1080" "1080x1920"                                          ← 名义 2K 但 ≤2.25MP，被压到 1.57MP
               "2048x2048" "2048x1152" "1152x2048"                              ← 真 2K 档（仅 pro，≥4MP 严格 1:1）
@@ -174,7 +174,7 @@ async def image_generate(
         n: 张数 1-10。1K 时 N>1 自动 5 并发；≥2K 强制 N=1（代理限流）。默认 1。
         model: 显式指定模型。留空时按 size 自动选（max edge ≥1600 用 pro，否则 non-pro）。
               可选值："gpt-image-2"（快、便宜）/ "gpt-image-2-pro"（高细节、≥2K 必需）。
-        save_dir: 输出目录。**必须在安全根目录 MICU_SAVE_DIR_ROOT 之下**（默认 ~/Pictures/micu-out）；
+        save_dir: 输出目录。**必须在安全根目录之下**（IMAGE_API_SAVE_DIR_ROOT / MICU_SAVE_DIR_ROOT 控制，默认 ~/Pictures/micu-out）；
                   传 root 之外路径会被拒。留空使用默认。
         basename: 文件名前缀（不带扩展名），仅允许 [A-Za-z0-9_\\-.]。
                   含 / .. 或路径分量会被拒。默认 "gen_<ns_timestamp>"。
@@ -201,9 +201,9 @@ async def image_generate(
         image_generate(prompt="cute sticker of a cat", size="1024x1024", n=4)
 
     Common errors and what to do:
-        "size W/H 必须是 8 的倍数" → 客户端入口拒，改 size 即可（OpenAI 端有时返回"divisible by 16" 提示，米醋 8 倍数已能过）。
+        "size W/H 必须是 8 的倍数" → 客户端入口拒，改 size 即可（OpenAI 端有时返回"divisible by 16" 提示，代理 8 倍数已能过）。
         "HTTP 524: timeout" → 已自动重试 3 次仍失败，建议改小 size 或稍后再试。
-        "未配置 API key" → 设置 MICU_API_KEY 环境变量或传 api_key 参数。
+        "未配置 API key" → 设置 IMAGE_API_KEY / MICU_API_KEY 环境变量或传 api_key 参数。
     """
     key, baseurl, model_from_provider = _resolve_connection(provider, api_key, base_url, model)
     if model_from_provider and not model:
@@ -374,7 +374,7 @@ async def image_generate(
 
     saved: list[dict] = []
     errors: list[str] = []
-    # 客户端循环 N 次单图请求（米醋 image_generation tool 不接受 n 字段）。
+    # 客户端循环 N 次单图请求（代理 image_generation 不接受 n 字段）。
     # ≥2K 一律给 retry_pro=True 让 524/超时被重试（不仅 pro，size tier 也触发）
     aggressive_retry = is_pro or tier in ("2k", "4k")
     # 并发策略（与 image_batch_edit 对齐）：
@@ -397,7 +397,7 @@ async def image_generate(
                 json_body={
                     "model": eff_model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "size": size,  # 米醋接受但 chat 路径下不生效
+                    "size": size,  # 代理接受但 chat 路径下不生效
                 },
             )
             chat_status, chat_text = await _call_with_retry(
@@ -497,9 +497,9 @@ async def image_edit(
     [路由实现]（实测确定，双路径）
       - 1K（边长 ≤1536）：走 /v1/images/edits multipart，**支持 alpha mask**。
         失败 fallback 到 /v1/chat/completions stream。
-      - 2K（边长 1600–2999）：走 /v1/images/generations + 米醋扩展字段 reference_image=data_url。
+      - 2K（边长 1600–2999）：走 /v1/images/generations + 扩展字段 reference_image=data_url。
         size 真实生效（实测 2048² 真 2048²）。
-        **此路径不支持 mask**（米醋扩展字段不接受 mask）；如需 mask 请降到 1K。
+        **此路径不支持 mask**（扩展字段不接受 mask）；如需 mask 请降到 1K。
       - 自动锁 pro：max edge ≥1600 → gpt-image-2-pro。
 
     [MASK 工作原理]（仅 1K 路径）
@@ -519,7 +519,7 @@ async def image_edit(
               "3840x2160" / "2160x3840"  ← 4K 已禁用（撞 CF 524 物理上限），传入直接拒
               默认 "1024x1024"。
         model: "gpt-image-2"（默认）/ "gpt-image-2-pro"（≥2K 自动切）。
-        save_dir: 输出目录（必须在安全根目录之下）。默认 ~/Pictures/micu-out 或 MICU_SAVE_DIR。
+        save_dir: 输出目录（必须在安全根目录之下）。默认 ~/Pictures/micu-out 或 IMAGE_API_SAVE_DIR。
         basename: 文件名前缀（仅 [A-Za-z0-9_-.]）。默认 "edit_<ns_ts>"。
         api_key: 覆盖 IMAGE_API_KEY / MICU_API_KEY 环境变量。一般留空。
         base_url: 覆盖默认 API 地址，可切换到任意 OpenAI 兼容中转。
@@ -679,7 +679,7 @@ async def image_edit(
     used_fallback = False
 
     if is_high_res:
-        # ≥2K 路径：走 generations + reference_image 米醋扩展字段（实测 size 真实生效）
+        # ≥2K 路径：走 generations + reference_image 扩展字段（实测 size 真实生效）
         gen_ep = Endpoint(
             url=f"{baseurl}/v1/images/generations",
             json_body={
@@ -962,7 +962,7 @@ async def image_multi_reference(
       想要真 4K 多图融合：两步法 — 此 tool 出 1K/2K 综合图 → image_generate(size="3840x2160") 描述同场景升 4K。
 
     [路由实现]（双路径 + 自动 fallback）
-      - 主路径：/v1/images/generations + image_urls=[...]（米醋扩展字段，size 真实生效）
+      - 主路径：/v1/images/generations + image_urls=[...]（扩展字段，size 真实生效）
       - 兜底：/v1/chat/completions + 顶层 image_urls + stream:true SSE（永不撞 CF 524，但 size 不生效输出 ~1.57MP）
       - 自动锁 pro：max edge ≥1600 → gpt-image-2-pro
       - 主路径 5xx/524 失败 → 自动 fallback chat stream，notes 标注降级原因
@@ -971,9 +971,9 @@ async def image_multi_reference(
     [LIMITS]（当前真实状态，会变化）
       - image_paths 长度 2-10 张。
       - **1K 稳定**：主路径 ~30-100s，size=1024² 实际输出 ~1.57MP。
-      - **2K 不稳定**：主路径 generations + image_urls 在米醋后端间歇 HTTP 500"系统繁忙"；
+      - **2K 不稳定**：主路径 generations + image_urls 在后端间歇 HTTP 500"系统繁忙"；
         触发 fallback 后改走 chat stream，size 字段被忽略，**实际仍输出 ~1.57MP**。
-      - 单张参考图建议 ≤2MB；总 base64 体积 ≤8MB（米醋代理上限实测约 10MB）。
+      - 单张参考图建议 ≤2MB；总 base64 体积 ≤8MB（代理上限实测约 10MB）。
 
     Args:
         prompt: 综合指令。例："combine the colors from img1 and the composition from img2 into a sunset cityscape".
@@ -1163,7 +1163,7 @@ async def image_multi_reference(
         notes.append(f"参考图体积估 {inflated_mb:.1f}MB，部分 serverless 代理可能拒收（一般 4MB 上限）")
 
     # 双路径 + fallback：
-    #   主路径：/v1/images/generations + image_urls （可拿真 2K/4K，但米醋间歇 500/524）
+    #   主路径：/v1/images/generations + image_urls （可拿真 2K/4K，但间歇 500/524）
     #   兜底：/v1/chat/completions + 顶层 image_urls + stream （永不撞 CF 524，但 size 不生效，输出固定 ~1.57MP）
     full_prompt = (
         f"Reference images are provided. Synthesize their visual elements (style, palette, "
@@ -1194,7 +1194,7 @@ async def image_multi_reference(
     # 只对可恢复的错误 fallback；400/401/403/413 等用户错误直接返回，避免掩盖真因
     if not (200 <= status < 300) and status in RETRYABLE_STATUS:
         # generations 失败 → 走 chat stream 兜底
-        notes.append(f"generations 主路径 HTTP {status}（米醋多图 + 高分辨率间歇拒），已 fallback chat stream（size 不生效，输出 ~1.57MP）")
+        notes.append(f"generations 主路径 HTTP {status}（多图 + 高分辨率间歇拒），已 fallback chat stream（size 不生效，输出 ~1.57MP）")
         used_fallback = True
         chat_ep = Endpoint(
             url=f"{baseurl}/v1/chat/completions",
@@ -1202,7 +1202,7 @@ async def image_multi_reference(
                 "model": eff_model,
                 "messages": [{"role": "user", "content": full_prompt}],
                 "image_urls": image_urls,
-                "size": size,  # 米醋接受但 chat 路径下不生效
+                "size": size,  # 代理接受但 chat 路径下不生效
             },
         )
         status, text = await _call_with_retry(chat_ep, key, retry_pro=is_pro, stream=True)
@@ -1260,7 +1260,7 @@ def server_info() -> dict[str, Any]:
     Returns:
         base_url, default_model, default_save_dir, api_key_configured: 当前配置。
         size_rules: size 字段的硬约束 + 代理实际行为（已通过实测确定）。
-        recommended_sizes: 各 tier 推荐 size（保证 W/H 都是 8 的倍数，米醋约束）。
+        recommended_sizes: 各 tier 推荐 size（保证 W/H 都是 8 的倍数，代理约束）。
         capability_matrix: 各 tool × 各 size tier 的可用性。
         retry_policy: 重试与并发策略。
     """
@@ -1274,7 +1274,7 @@ def server_info() -> dict[str, Any]:
         "grok_available_models": GROK_AVAILABLE_MODELS,
         "default_save_dir": str(DEFAULT_SAVE_DIR),
         "save_dir_source": _SAVE_DIR_SOURCE,
-        "save_dir_priority": "tool 参数 > config.json save_dir > MICU_SAVE_DIR_ROOT > MICU_SAVE_DIR > 默认 (~/Pictures/micu-out)",
+        "save_dir_priority": "tool 参数 > config.json save_dir > IMAGE_API_SAVE_DIR_ROOT > MICU_SAVE_DIR_ROOT > IMAGE_API_SAVE_DIR > MICU_SAVE_DIR > 默认 (~/Pictures/micu-out)",
         "api_key_configured": bool(API_KEY),
         "config_file": str(_CONFIG_PATH),
         "providers": {
@@ -1285,7 +1285,7 @@ def server_info() -> dict[str, Any]:
         "grok_api_key_configured": bool(GROK_API_KEY),
         "size_rules": {
             "format": "WxH 字符串（如 '1024x1024'）",
-            "alignment": f"W 与 H 都必须是 {SIZE_ALIGNMENT} 的整数倍（米醋实测约束，OpenAI 官方要 16）",
+            "alignment": f"W 与 H 都必须是 {SIZE_ALIGNMENT} 的整数倍（实测约束，OpenAI 官方要 16）",
             "edge_range": f"W/H 必须在 [{MIN_SIZE_EDGE}, {MAX_SIZE_EDGE}] 范围内",
             "compress_below_2_25mp": (
                 "请求总像素 ≤ 2.25MP（如 1024² / 1280×720 / 1500² / 1920×1080）会被代理"
@@ -1301,7 +1301,7 @@ def server_info() -> dict[str, Any]:
         "safety_constraints": {
             "n_range": f"image_generate 的 n ∈ [1, {MAX_N}]，超出立即拒（防 burn quota）",
             "save_dir_root": (
-                f"所有输出强制落在 MICU_SAVE_DIR_ROOT={_SAVE_ROOT} 之下；"
+                f"所有输出强制落在安全根目录 {_SAVE_ROOT} 之下（IMAGE_API_SAVE_DIR_ROOT 控制）；"
                 "传 root 之外路径会被拒"
             ),
             "basename_charset": "basename 仅允许 [A-Za-z0-9_-.]，禁含 / .. 和路径分量",
@@ -1362,7 +1362,7 @@ def server_info() -> dict[str, Any]:
             ),
         },
         "response_handling": {
-            "saved_to_disk": "所有生成的图片落盘到 save_dir（默认 cwd/out 或 MICU_SAVE_DIR）",
+            "saved_to_disk": "所有生成的图片落盘到 save_dir（默认 ~/Pictures/micu-out 或 IMAGE_API_SAVE_DIR）",
             "actual_size_field": "返回的 saved[].actual_size 是从 PNG/JPEG header 读出的真实像素，可与请求 size 对比验证",
             "extract_paths": "支持 data[].b64_json / data[].url / chat content markdown 三种响应格式",
             "grok_extract_paths": "Grok 也支持 data[].b64_json / data[].url，size 由本地映射到 resolution/aspect_ratio",

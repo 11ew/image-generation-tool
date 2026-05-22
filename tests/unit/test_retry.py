@@ -193,7 +193,7 @@ class TestExtractImagePayload:
         assert b64 is None and url is None
 
     def test_string_response(self):
-        # 米醋偶尔返回纯字符串（错误页等）→ 不抛
+        # 偶尔返回纯字符串（错误页等）→ 不抛
         b64, url = S._extract_image_payload("garbage")
         assert b64 is None and url is None
 

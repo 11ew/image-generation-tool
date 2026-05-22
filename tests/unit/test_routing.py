@@ -147,7 +147,7 @@ class TestGrokResolution:
         ("1599x900", "1k"),
         ("1600x1600", "2k"),
         ("2048x2048", "2k"),
-        ("3840x2160", "2k"),  # 4K 也映射到 2k（米醋后端没有 4K 档）
+        ("3840x2160", "2k"),  # 4K 也映射到 2k（后端没有 4K 档）
     ])
     def test_resolution_mapping(self, size, res):
         assert S._grok_resolution(size) == res
