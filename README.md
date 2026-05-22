@@ -120,7 +120,7 @@ W 和 H 都必须是 **8 的整数倍**（米醋实测约束）。详见 `server
 | 层 | 类型 | 作用范围 | 实现 |
 |---|---|---|---|
 | 1 | `asyncio.Semaphore(1)` | 同 MCP 进程内 | 零系统调用本地排队 |
-| 2 | 跨进程文件锁 | 整机（同 user）所有 MCP 进程 | `~/.cache/micu-image/bigsize.lock`<br/>POSIX：`fcntl.flock(LOCK_EX)`<br/>Windows：`msvcrt.locking(LK_LOCK)` 循环 |
+| 2 | 跨进程文件锁 | 整机（同 user）所有 MCP 进程 | `~/.cache/image-generation-tool/bigsize.lock`<br/>POSIX：`fcntl.flock(LOCK_EX)`<br/>Windows：`msvcrt.locking(LK_LOCK)` 循环 |
 
 ```
 窗口 A ─→ MCP 进程 A ─┐
@@ -170,7 +170,7 @@ Windows 自动用 `msvcrt.locking` 实现等价跨进程互斥，无新依赖。
 
 | 症状 | 排查 |
 |---|---|
-| Claude Code 里看不到工具 | 重启客户端；检查 `~/.claude.json` 里 `mcpServers.micu-image` 是否写入 |
+| Claude Code 里看不到工具 | 重启客户端；检查 `~/.claude.json` 里 `mcpServers.image-generation-tool` 是否写入 |
 | `MICU_API_KEY 未配置` | 重跑 `install.py`，或手动改配置文件里 `env.MICU_API_KEY` |
 | 4K 图返回 ~1254×1254 / 1672×940 | 命中 1.57 MP 福利档；要真 4K 必须 ≥ 4 MP（`2048²` / `3840×2160`） |
 | `image_edit` 4K 直接报 "已禁用" | 设计如此（CF 524 物理上限）；改 2K 或两步法（见上） |
@@ -193,7 +193,7 @@ ls ~/.claude.json.bak.*                       # 看备份时间戳
 cp ~/.claude.json.bak.YYYYMMDD_HHMMSS ~/.claude.json
 ```
 
-要换 key / 输出目录，重跑 `python install.py` 即可（自动覆盖旧 micu-image 节，先备份）。
+要换 key / 输出目录，重跑 `python install.py` 即可（自动覆盖旧 image-generation-tool 节，先备份）。
 
 ---
 
@@ -206,7 +206,7 @@ cp ~/.claude.json.bak.YYYYMMDD_HHMMSS ~/.claude.json
    ```json
    {
      "mcpServers": {
-       "micu-image": {
+       "image-generation-tool": {
          "command": "python",
          "args": ["<你 clone 的绝对路径>/server.py"],
          "env": {

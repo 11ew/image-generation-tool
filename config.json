@@ -1,0 +1,16 @@
+{
+  "default_provider": "DGB",
+  "save_dir": "E:\注册机",
+  "providers": {
+    "micu": {
+      "base_url": "https://www.micuapi.ai",
+      "api_key": "sk-M9nIwdNFhIhNszEFgnNMgzaaU5AFSy5fkUc6MhyAZBc4yGxf",
+      "model": "gpt-image-2"
+    },
+    "DGB": {
+      "base_url": "https://freeapi.dgbmc.top",
+      "api_key": "sk-q2y94hskkkGBrDh3ge4q3ET9QLq26DuBjx0C9Js7EsR6e8fX",
+      "model": "gpt-image-2"
+    }
+  }
+}

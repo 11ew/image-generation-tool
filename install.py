@@ -249,9 +249,9 @@ def write_claude(server_path: str, env_dict: dict) -> Path:
         if not isinstance(data, dict):
             err("~/.claude.json 顶层不是 object, 备份已留, 请手动检查")
     servers = data.setdefault("mcpServers", {})
-    if "micu-image" in servers:
-        info("已存在 micu-image 配置, 覆盖")
-    servers["micu-image"] = {
+    if "image-generation-tool" in servers:
+        info("已存在 image-generation-tool 配置, 覆盖")
+    servers["image-generation-tool"] = {
         "command": sys.executable,
         "args": [server_path],
         "env": env_dict,
@@ -272,7 +272,7 @@ def write_codex(server_path: str, env_dict: dict) -> Path:
 
     env_inline = ", ".join(f"{k} = {tstr(v)}" for k, v in env_dict.items())
     block = (
-        "\n[mcp_servers.micu-image]\n"
+        "\n[mcp_servers.image-generation-tool]\n"
         f"command = {tstr(sys.executable)}\n"
         f"args = [{tstr(server_path)}]\n"
         f"env = {{ {env_inline} }}\n"
@@ -280,8 +280,8 @@ def write_codex(server_path: str, env_dict: dict) -> Path:
 
     if cfg.exists():
         existing = cfg.read_text(encoding="utf-8")
-        if "[mcp_servers.micu-image]" in existing:
-            warn("已存在 [mcp_servers.micu-image] 节, 跳过 (避免破坏其他配置)")
+        if "[mcp_servers.image-generation-tool]" in existing:
+            warn("已存在 [mcp_servers.image-generation-tool] 节, 跳过 (避免破坏其他配置)")
             warn(f"如需更新: 手动删旧节后重跑, 或编辑 {cfg}")
             return cfg
         _backup(cfg)

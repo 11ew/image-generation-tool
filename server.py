@@ -1,7 +1,7 @@
-"""米醋 gpt-image-2 MCP server.
+"""gpt-image-2 MCP server — 支持任意 OpenAI 兼容中转 API。
 
-把 米醋画图 网页里跑通的代理路由策略移植到 MCP，让 Claude Code 直接调起来。
-关键策略沿用米醋画图网页版（gpt-image2 工具）实测得到的路由 / 重试 / 限流规则。
+支持米醋、OpenAI 官方、以及任何兼容 /v1/images/generations 和 /v1/images/edits 的中转服务。
+通过环境变量或运行时参数指定 base_url 和 api_key 即可切换服务商。
 """
 from __future__ import annotations
 
@@ -35,24 +35,141 @@ except ImportError:
         _LOCK_BACKEND = "none"
 _FILE_LOCK_AVAILABLE = _LOCK_BACKEND != "none"
 
+# ---------- 配置文件 ----------
+# 优先级：tool 参数 > 配置文件 > 环境变量 > 默认值
+# 配置文件路径：与 server.py 同目录下的 config.json
+
+_CONFIG_PATH = Path(
+    os.environ.get("MICU_CONFIG", str(Path(__file__).parent / "config.json"))
+).expanduser()
+
+_PROVIDERS: dict[str, dict[str, str]] = {}
+_DEFAULT_PROVIDER: str = ""
+_CONFIG_SAVE_DIR: str = ""
+
+
+def _tolerant_json_repair(text: str) -> str:
+    """容错预处理：仅修复字符串字面量内的非法反斜杠转义，其它一概不动。
+
+    Windows 用户经常写成 "E:\\注册机" 形式（单反斜杠），标准 JSON 会拒。
+    本函数扫描字符串字面量内部，把 \\X(X 不是合法 JSON 转义字符)替换为 \\\\X。
+    合法转义 \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX 原样保留。
+    """
+    valid_escape_chars = set('"\\/bfnrtu')
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        c = text[i]
+        if not in_string:
+            out.append(c)
+            if c == '"':
+                in_string = True
+            i += 1
+            continue
+        # 字符串内
+        if c == '\\':
+            if i + 1 < n and text[i + 1] in valid_escape_chars:
+                out.append(c)
+                out.append(text[i + 1])
+                i += 2
+            else:
+                out.append('\\\\')
+                i += 1
+        elif c == '"':
+            out.append(c)
+            in_string = False
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
+def _load_config() -> None:
+    """从配置文件加载 providers 和 save_dir。启动时调用一次。
+
+    支持的 save_dir 写法（笨蛋用 Windows 路径再也不用纠结了）：
+      - "E:/注册机"            正斜杠（推荐，跨平台）
+      - "E:\\\\注册机"          标准 JSON 双反斜杠
+      - "E:\\注册机"            单反斜杠（自动修复）
+      - "~/Pictures/out"       支持 ~ 展开
+    """
+    global _PROVIDERS, _DEFAULT_PROVIDER, _CONFIG_SAVE_DIR
+    if not _CONFIG_PATH.is_file():
+        return
+    try:
+        raw = _CONFIG_PATH.read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        return
+    try:
+        cfg = json.loads(raw)
+    except json.JSONDecodeError:
+        try:
+            cfg = json.loads(_tolerant_json_repair(raw))
+        except json.JSONDecodeError:
+            return
+    if not isinstance(cfg, dict):
+        return
+    _DEFAULT_PROVIDER = cfg.get("default_provider", "") or ""
+    save_dir = cfg.get("save_dir", "")
+    if isinstance(save_dir, str):
+        _CONFIG_SAVE_DIR = save_dir.strip()
+    providers = cfg.get("providers", {})
+    if isinstance(providers, dict):
+        _PROVIDERS = {k: v for k, v in providers.items() if isinstance(v, dict)}
+
+
+_load_config()
+
+
+def _resolve_provider(provider: str | None) -> tuple[str | None, str | None, str | None]:
+    """根据 provider 名称查配置文件，返回 (base_url, api_key, model)。未找到返回三个 None。"""
+    name = (provider or "").strip()
+    if not name:
+        name = _DEFAULT_PROVIDER
+    if not name or name not in _PROVIDERS:
+        return None, None, None
+    p = _PROVIDERS[name]
+    return p.get("base_url"), p.get("api_key"), p.get("model")
+
+
 # ---------- 配置（env 可覆盖）----------
-DEFAULT_BASEURL = os.environ.get("MICU_BASEURL", "https://www.micuapi.ai")
-API_KEY = os.environ.get("MICU_API_KEY", "")
-DEFAULT_MODEL = os.environ.get("MICU_MODEL", "gpt-image-2")
-# 米醋是国内站，不应走 shell 的 SOCKS/HTTP 代理；默认 trust_env=False。
-# 设 MICU_USE_SHELL_PROXY=1 才让 httpx 拾取 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY。
-_TRUST_ENV = os.environ.get("MICU_USE_SHELL_PROXY", "").strip() in ("1", "true", "yes")
+# 支持通用环境变量名（IMAGE_API_*）和旧版米醋变量名（MICU_*），通用优先
+DEFAULT_BASEURL = os.environ.get("IMAGE_API_BASEURL") or os.environ.get("MICU_BASEURL", "https://www.micuapi.ai")
+API_KEY = os.environ.get("IMAGE_API_KEY") or os.environ.get("MICU_API_KEY", "")
+DEFAULT_MODEL = os.environ.get("IMAGE_API_MODEL") or os.environ.get("MICU_MODEL", "gpt-image-2")
+# 默认 trust_env=False（不走 shell 代理）。设 MICU_USE_SHELL_PROXY=1 或 IMAGE_API_USE_PROXY=1 启用。
+_TRUST_ENV = (
+    os.environ.get("IMAGE_API_USE_PROXY", "").strip() in ("1", "true", "yes")
+    or os.environ.get("MICU_USE_SHELL_PROXY", "").strip() in ("1", "true", "yes")
+)
 
 # save_dir 的安全根目录：tool 调用方无论传什么 save_dir，都不能写到此根之外。
-# 默认 = 用户家目录下的 Pictures/micu-out；可用 MICU_SAVE_DIR_ROOT 覆盖。
-_SAVE_ROOT = Path(os.environ.get(
-    "MICU_SAVE_DIR_ROOT",
-    str(Path.home() / "Pictures" / "micu-out"),
-)).expanduser().resolve()
+# 优先级：config.json save_dir > MICU_SAVE_DIR_ROOT > MICU_SAVE_DIR > 默认（~/Pictures/micu-out）
+# 单一字段 save_dir 同时作为 _SAVE_ROOT（沙箱）与 DEFAULT_SAVE_DIR（默认落盘目录）。
+_SAVE_DIR_SOURCE: str  # "config" | "env_root" | "env_dir" | "default"
 
-# DEFAULT_SAVE_DIR 必须默认与 _SAVE_ROOT 一致，否则手动起 server（不走 install.py）
-# 时会触发 _resolve_save_dir 把 cwd/out 重定向到 _SAVE_ROOT，对用户是静默的坑。
-DEFAULT_SAVE_DIR = Path(os.environ.get("MICU_SAVE_DIR", str(_SAVE_ROOT)))
+
+def _resolve_initial_save_dir() -> tuple[Path, str]:
+    """解析启动期 save_dir，返回 (绝对路径, 来源标签)。"""
+    if _CONFIG_SAVE_DIR:
+        return Path(_CONFIG_SAVE_DIR).expanduser().resolve(), "config"
+    env_root = os.environ.get("MICU_SAVE_DIR_ROOT")
+    if env_root:
+        return Path(env_root).expanduser().resolve(), "env_root"
+    env_dir = os.environ.get("MICU_SAVE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve(), "env_dir"
+    return (Path.home() / "Pictures" / "micu-out").resolve(), "default"
+
+
+_SAVE_ROOT, _SAVE_DIR_SOURCE = _resolve_initial_save_dir()
+
+# DEFAULT_SAVE_DIR 与 _SAVE_ROOT 同源，避免 _resolve_save_dir 把默认目录重定向到 root
+# 而对用户静默生效。tool 参数 save_dir 仍可指定 root 之内任意子目录。
+DEFAULT_SAVE_DIR = _SAVE_ROOT
 
 PRO_MODEL = "gpt-image-2-pro"
 NONPRO_MODEL = "gpt-image-2"
@@ -796,7 +913,7 @@ _BIG_SIZE_LOCK: asyncio.Semaphore | None = None
 # 跨进程锁文件位置：固定 ~/.cache 下的 user-scoped 路径。
 # 不用 tempfile.gettempdir() 是因为 Mac launchd 给 GUI 进程的 TMPDIR 与 terminal 进程不同
 # (/var/folders/<hash>/T/ vs /tmp/...)，会让 GUI 启动的 Claude Code 与 terminal MCP 锁不同文件。
-_BIG_SIZE_FILE_LOCK_PATH = Path.home() / ".cache" / "micu-image" / "bigsize.lock"
+_BIG_SIZE_FILE_LOCK_PATH = Path.home() / ".cache" / "image-generation-tool" / "bigsize.lock"
 
 
 def _get_big_size_lock() -> asyncio.Semaphore:
@@ -981,21 +1098,29 @@ def _error_detail(text: str) -> str:
 
 # ---------- MCP 主体 ----------
 
-mcp = FastMCP("micu-image")
+mcp = FastMCP("image-generation-tool")
 
 
-def _get_key(override: str | None) -> str:
-    key = (override or "").strip() or API_KEY
+def _resolve_connection(
+    provider: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> tuple[str, str, str | None]:
+    """解析连接参数。优先级：显式参数 > provider 配置 > 环境变量。
+    返回 (key, baseurl, model_override)。
+    """
+    p_url, p_key, p_model = _resolve_provider(provider)
+    key = (api_key or "").strip() or (p_key or "").strip() or API_KEY
     if not key:
         raise RuntimeError(
-            "未配置 API key。请设置 MICU_API_KEY 环境变量，或在调用时传 api_key 参数。"
+            "未配置 API key。请设置 IMAGE_API_KEY（或 MICU_API_KEY）环境变量，"
+            "或在配置文件中配置 provider，或在调用时传 api_key 参数。"
         )
-    return key
-
-
-def _get_baseurl() -> str:
-    """baseurl 锁在启动时的 env，运行期 tool 不接受覆盖（防 API key 外泄到攻击者 host）。"""
-    return DEFAULT_BASEURL
+    url = (base_url or "").strip() or (p_url or "").strip() or DEFAULT_BASEURL
+    url = url.rstrip("/")
+    eff_model = (model or "").strip() or (p_model or "").strip() or None
+    return key, url, eff_model
 
 
 @mcp.tool()
@@ -1007,8 +1132,10 @@ async def image_generate(
     save_dir: str | None = None,
     basename: str | None = None,
     api_key: str | None = None,
+    base_url: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
-    """文本生成图像（text-to-image）。米醋代理 + gpt-image-2 系列。
+    """文本生成图像（text-to-image）。支持任意 OpenAI 兼容中转 API。
 
     [WHAT] 把一段文字 prompt 渲染成 1 张或 N 张图像，落盘到本地。
 
@@ -1049,8 +1176,8 @@ async def image_generate(
                   传 root 之外路径会被拒。留空使用默认。
         basename: 文件名前缀（不带扩展名），仅允许 [A-Za-z0-9_\\-.]。
                   含 / .. 或路径分量会被拒。默认 "gen_<ns_timestamp>"。
-        api_key: 覆盖 MICU_API_KEY 环境变量。一般留空。
-                 注意：base_url 已锁在启动时 env，运行期不接受 tool 参数（防 key 外泄到攻击者 host）。
+        api_key: 覆盖 IMAGE_API_KEY / MICU_API_KEY 环境变量。一般留空。
+        base_url: 覆盖默认 API 地址，可切换到任意 OpenAI 兼容中转。例如 "https://api.openai.com"。
 
     Returns: dict 含以下字段：
         ok (bool): 至少有 1 张成功才为 True。
@@ -1076,8 +1203,9 @@ async def image_generate(
         "HTTP 524: timeout" → 已自动重试 3 次仍失败，建议改小 size 或稍后再试。
         "未配置 API key" → 设置 MICU_API_KEY 环境变量或传 api_key 参数。
     """
-    key = _get_key(api_key)
-    baseurl = _get_baseurl()
+    key, baseurl, model_from_provider = _resolve_connection(provider, api_key, base_url, model)
+    if model_from_provider and not model:
+        model = model_from_provider
 
     # === 入口校验（一条条 return 错误，不再静默 ok=False）===
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1239,6 +1367,8 @@ async def image_edit(
     save_dir: str | None = None,
     basename: str | None = None,
     api_key: str | None = None,
+    base_url: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """图像编辑（image-to-image，单张输入，**支持 1K + 真 2K**；4K 已禁用见下）。
 
@@ -1282,7 +1412,8 @@ async def image_edit(
         model: "gpt-image-2"（默认）/ "gpt-image-2-pro"（≥2K 自动切）。
         save_dir: 输出目录（必须在安全根目录之下）。默认 ~/Pictures/micu-out 或 MICU_SAVE_DIR。
         basename: 文件名前缀（仅 [A-Za-z0-9_-.]）。默认 "edit_<ns_ts>"。
-        api_key: 覆盖 MICU_API_KEY；base_url 已锁在启动期 env，运行期不接受。
+        api_key: 覆盖 IMAGE_API_KEY / MICU_API_KEY 环境变量。一般留空。
+        base_url: 覆盖默认 API 地址，可切换到任意 OpenAI 兼容中转。
 
     Returns: dict 含：
         ok (bool): 是否成功。
@@ -1307,8 +1438,9 @@ async def image_edit(
         "size=3840x2160 (4K) 在 image_edit 已禁用" → 4K image_edit 物理撞 CF 524 上限，请改 2K 或两步法。
         "HTTP 524" → 2K 单图正常 ~50s，撞了说明 origin 那阵特别忙；自动重试仍失败请稍后再试。
     """
-    key = _get_key(api_key)
-    baseurl = _get_baseurl()
+    key, baseurl, model_from_provider = _resolve_connection(provider, api_key, base_url, model)
+    if model_from_provider and not model:
+        model = model_from_provider
 
     # === 入口校验 ===
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1506,6 +1638,8 @@ async def image_batch_edit(
     model: str | None = None,
     save_dir: str | None = None,
     api_key: str | None = None,
+    base_url: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """批量图像编辑：N 张输入图 → N 张输出图，每张独立应用同一指令。
 
@@ -1531,7 +1665,8 @@ async def image_batch_edit(
         size: 输出 size，仅 1K 档。默认 "1024x1024"。
         model: "gpt-image-2" / "gpt-image-2-pro"。留空按 size 自动选。
         save_dir: 输出目录（必须在安全根目录之下）。文件名 batch_<ts>_<idx>.png。
-        api_key: 覆盖 MICU_API_KEY；base_url 已锁在启动期 env，运行期不接受。
+        api_key: 覆盖 IMAGE_API_KEY / MICU_API_KEY 环境变量。一般留空。
+        base_url: 覆盖默认 API 地址，可切换到任意 OpenAI 兼容中转。
 
     Returns: dict 含：
         ok (bool): True 表示至少 1 张成功。
@@ -1548,8 +1683,9 @@ async def image_batch_edit(
             size="1024x1024",
         )
     """
-    key = _get_key(api_key)
-    baseurl = _get_baseurl()
+    key, baseurl, model_from_provider = _resolve_connection(provider, api_key, base_url, model)
+    if model_from_provider and not model:
+        model = model_from_provider
 
     # === 入口校验 ===
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1593,6 +1729,8 @@ async def image_batch_edit(
                 save_dir=str(out_dir),
                 basename=f"batch_{time.time_ns()}_{idx + 1}",
                 api_key=key,
+                base_url=base_url,
+                provider=provider,
             )
             r["index"] = idx + 1
             r["input"] = path_str
@@ -1639,6 +1777,8 @@ async def image_multi_reference(
     save_dir: str | None = None,
     basename: str | None = None,
     api_key: str | None = None,
+    base_url: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """多图融合参考 → 输出 1 张新图（支持 1K + 不稳的真 2K；4K 已禁用）。
 
@@ -1681,7 +1821,8 @@ async def image_multi_reference(
         model: "gpt-image-2"（默认）/ "gpt-image-2-pro"（≥2K 必需，自动切换）。
         save_dir: 输出目录（必须在安全根目录之下）。
         basename: 文件名前缀（仅 [A-Za-z0-9_-.]，含 / .. 会被拒）。默认 "multiref_<ns_ts>"。
-        api_key: 覆盖 MICU_API_KEY；base_url 已锁在启动期 env，运行期不接受。
+        api_key: 覆盖 IMAGE_API_KEY / MICU_API_KEY 环境变量。一般留空。
+        base_url: 覆盖默认 API 地址，可切换到任意 OpenAI 兼容中转。
 
     Returns: dict 含：
         ok (bool): 是否成功。
@@ -1710,8 +1851,9 @@ async def image_multi_reference(
         "size=3840x2160 (4K) 在 image_multi_reference 已禁用" → 4K 多图融合物理撞 CF 524；
             两步法：先 1K/2K 出综合图 → image_generate(size="3840x2160") 升 4K。
     """
-    key = _get_key(api_key)
-    baseurl = _get_baseurl()
+    key, baseurl, model_from_provider = _resolve_connection(provider, api_key, base_url, model)
+    if model_from_provider and not model:
+        model = model_from_provider
 
     # === 入口校验 ===
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1870,7 +2012,15 @@ def server_info() -> dict[str, Any]:
         "default_model": DEFAULT_MODEL,
         "available_models": [NONPRO_MODEL, PRO_MODEL],
         "default_save_dir": str(DEFAULT_SAVE_DIR),
+        "save_dir_source": _SAVE_DIR_SOURCE,
+        "save_dir_priority": "tool 参数 > config.json save_dir > MICU_SAVE_DIR_ROOT > MICU_SAVE_DIR > 默认 (~/Pictures/micu-out)",
         "api_key_configured": bool(API_KEY),
+        "config_file": str(_CONFIG_PATH),
+        "providers": {
+            "default_provider": _DEFAULT_PROVIDER or "(未设置，使用环境变量)",
+            "available": list(_PROVIDERS.keys()) if _PROVIDERS else [],
+            "usage": "在 tool 调用时传 provider='名称' 即可切换；或修改配置文件的 default_provider",
+        },
         "size_rules": {
             "format": "WxH 字符串（如 '1024x1024'）",
             "alignment": f"W 与 H 都必须是 {SIZE_ALIGNMENT} 的整数倍（米醋实测约束，OpenAI 官方要 16）",
@@ -1899,7 +2049,7 @@ def server_info() -> dict[str, Any]:
             ),
             "input_image_validation": "所有输入图按 magic bytes 校验为 PNG/JPEG/WebP/GIF；非图片立即拒（防本地任意文件外传）",
             "response_size_limit": f"远端响应 ≤{MAX_RESPONSE_BYTES//1024//1024}MB；超过中断不落盘",
-            "base_url_locked": "base_url 锁在启动期 MICU_BASEURL env，运行期 tool 不接受参数（防 key 外泄到攻击者 host）",
+            "base_url_override": "base_url 支持运行时通过 tool 参数覆盖，可切换不同中转服务商；默认值由 IMAGE_API_BASEURL 或 MICU_BASEURL 环境变量设定",
         },
         "recommended_sizes": {
             "1k_福利档_约1.57MP": sorted(VALID_SIZES_1K),
@@ -1948,7 +2098,7 @@ def server_info() -> dict[str, Any]:
             "trigger": "model 含 'pro' 或 size tier ∈ {2k, 4k}",
             "concurrency_2k_4k": (
                 "双层锁: (1) 进程内 asyncio.Semaphore(1) 同 MCP 进程内并发本地排队; "
-                "(2) 跨进程文件锁 @ ~/.cache/micu-image/bigsize.lock，POSIX 用 fcntl.flock，"
+                "(2) 跨进程文件锁 @ ~/.cache/image-generation-tool/bigsize.lock，POSIX 用 fcntl.flock，"
                 "Windows 用 msvcrt.locking —— 多 Claude Code/Codex 窗口各自独立 MCP 子进程时"
                 "跨进程串行打 origin，整机任意时刻只有一张 ≥2K 在 origin 排队。"
             ),
