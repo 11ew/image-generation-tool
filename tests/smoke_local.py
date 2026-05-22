@@ -210,15 +210,15 @@ async def test_entries() -> None:
             fail(f"RuntimeError 内容不匹配: {e}")
 
     # 2.10 服务端入口校验链路完整（注意 client 侧拒在 raise 之前）
-    # prompt 空校验早于 _get_key，所以 prompt='' 返回 dict（已在 2.1 验证）
-    # 反向：先校验 N 再到 _get_key
+    # prompt 空校验早于 _resolve_connection，所以 prompt='' 返回 dict（已在 2.1 验证）
+    # 反向：先校验 N 再到 _resolve_connection
     try:
         r = await S.image_generate(prompt="hi", size="1024x1024", n=2)
-        # 1K + n=2 不在 _get_key 之前拒（n 校验在最早）→ 应该走到 _get_key raise
+        # 1K + n=2 不在 _resolve_connection 之前拒（n 校验在最早）→ 应该走到 _resolve_connection raise
         fail(f"n=2 + no key 应 raise，但返回 {r}")
     except RuntimeError as e:
         if "API key" in str(e):
-            ok("image_generate n=2 + no key → 走到 _get_key raise（早期校验全部 OK）")
+            ok("image_generate n=2 + no key → 走到 _resolve_connection raise（早期校验全部 OK）")
         else:
             fail(f"RuntimeError 不匹配: {e}")
 

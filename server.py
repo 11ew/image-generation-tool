@@ -251,9 +251,6 @@ async def image_generate(
         baseurl = _get_grok_baseurl()
         if n > 1:
             notes.append(f"Grok 路径保留请求的 n={n}")
-    else:
-        key = _get_key(api_key)
-        baseurl = _get_baseurl()
     tier = _size_tier(size)
     if not use_grok and tier in ("2k", "4k") and n > 1:
         notes.append(f"{tier.upper()} 强制 N=1，已忽略请求的 n={n}")
@@ -647,8 +644,6 @@ async def image_edit(
             "saved": saved_info,
             "notes": notes,
         }
-    key = _get_key(api_key)
-    baseurl = _get_baseurl()
     edge = _max_edge(size)
     is_high_res = edge >= HIGH_RES_EDGE
 
@@ -1134,8 +1129,6 @@ async def image_multi_reference(
             "saved": saved_info,
             "notes": notes,
         }
-    key = _get_key(api_key)
-    baseurl = _get_baseurl()
     is_pro = "pro" in eff_model.lower()
     stem = safe_stem or _default_basename("multiref")
 
