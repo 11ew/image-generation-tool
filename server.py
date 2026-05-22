@@ -1,1099 +1,88 @@
-"""gpt-image-2 MCP server — 支持任意 OpenAI 兼容中转 API。
+"""gpt-image-2 MCP server (entry point) — 支持任意 OpenAI 兼容中转 API。
 
-支持米醋、OpenAI 官方、以及任何兼容 /v1/images/generations 和 /v1/images/edits 的中转服务。
-通过环境变量或运行时参数指定 base_url 和 api_key 即可切换服务商。
+重构后所有辅助函数 / 配置常量 / HTTP / 锁 / 保存 / extract / routing / validation
+均迁移到 micu_image_mcp/ 内部 package。
+
+本文件只保留：
+  1. import 必要符号到 server module 命名空间
+  2. mcp = FastMCP("image-generation-tool") + @mcp.tool() 函数
+  3. main() entry
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
-import os
-import random
-import re
 import time
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
-from pathlib import Path
+from contextlib import asynccontextmanager  # noqa: F401  (历史 re-export)
+from dataclasses import dataclass  # noqa: F401
+from pathlib import Path  # noqa: F401
 from typing import Any
 
-import httpx
+import httpx  # noqa: F401  (历史 re-export, tests/_common 可能引用)
 from mcp.server.fastmcp import FastMCP
 
-# 跨进程文件锁：POSIX 用 fcntl.flock；Windows 用 msvcrt.locking。
-# 都是 stdlib 0 依赖；进程崩溃 → 内核关 fd → 锁自动释放，不留死锁。
-_LOCK_BACKEND: str  # "posix" | "windows" | "none"
-try:
-    import fcntl  # type: ignore[import-untyped]
-    _LOCK_BACKEND = "posix"
-except ImportError:
-    try:
-        import msvcrt  # type: ignore[import-untyped]
-        _LOCK_BACKEND = "windows"
-    except ImportError:
-        _LOCK_BACKEND = "none"
-_FILE_LOCK_AVAILABLE = _LOCK_BACKEND != "none"
-
-# ---------- 配置文件 ----------
-# 优先级：tool 参数 > 配置文件 > 环境变量 > 默认值
-# 配置文件路径：与 server.py 同目录下的 config.json
-
-_CONFIG_PATH = Path(
-    os.environ.get("MICU_CONFIG", str(Path(__file__).parent / "config.json"))
-).expanduser()
-
-_PROVIDERS: dict[str, dict[str, str]] = {}
-_DEFAULT_PROVIDER: str = ""
-_CONFIG_SAVE_DIR: str = ""
-
-
-def _tolerant_json_repair(text: str) -> str:
-    """容错预处理：仅修复字符串字面量内的非法反斜杠转义，其它一概不动。
-
-    Windows 用户经常写成 "E:\\注册机" 形式（单反斜杠），标准 JSON 会拒。
-    本函数扫描字符串字面量内部，把 \\X(X 不是合法 JSON 转义字符)替换为 \\\\X。
-    合法转义 \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX 原样保留。
-    """
-    valid_escape_chars = set('"\\/bfnrtu')
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_string = False
-    while i < n:
-        c = text[i]
-        if not in_string:
-            out.append(c)
-            if c == '"':
-                in_string = True
-            i += 1
-            continue
-        # 字符串内
-        if c == '\\':
-            if i + 1 < n and text[i + 1] in valid_escape_chars:
-                out.append(c)
-                out.append(text[i + 1])
-                i += 2
-            else:
-                out.append('\\\\')
-                i += 1
-        elif c == '"':
-            out.append(c)
-            in_string = False
-            i += 1
-        else:
-            out.append(c)
-            i += 1
-    return ''.join(out)
-
-
-def _load_config() -> None:
-    """从配置文件加载 providers 和 save_dir。启动时调用一次。
-
-    支持的 save_dir 写法（笨蛋用 Windows 路径再也不用纠结了）：
-      - "E:/注册机"            正斜杠（推荐，跨平台）
-      - "E:\\\\注册机"          标准 JSON 双反斜杠
-      - "E:\\注册机"            单反斜杠（自动修复）
-      - "~/Pictures/out"       支持 ~ 展开
-    """
-    global _PROVIDERS, _DEFAULT_PROVIDER, _CONFIG_SAVE_DIR
-    if not _CONFIG_PATH.is_file():
-        return
-    try:
-        raw = _CONFIG_PATH.read_text(encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        return
-    try:
-        cfg = json.loads(raw)
-    except json.JSONDecodeError:
-        try:
-            cfg = json.loads(_tolerant_json_repair(raw))
-        except json.JSONDecodeError:
-            return
-    if not isinstance(cfg, dict):
-        return
-    _DEFAULT_PROVIDER = cfg.get("default_provider", "") or ""
-    save_dir = cfg.get("save_dir", "")
-    if isinstance(save_dir, str):
-        _CONFIG_SAVE_DIR = save_dir.strip()
-    providers = cfg.get("providers", {})
-    if isinstance(providers, dict):
-        _PROVIDERS = {k: v for k, v in providers.items() if isinstance(v, dict)}
-
-
-_load_config()
-
-
-def _resolve_provider(provider: str | None) -> tuple[str | None, str | None, str | None]:
-    """根据 provider 名称查配置文件，返回 (base_url, api_key, model)。未找到返回三个 None。"""
-    name = (provider or "").strip()
-    if not name:
-        name = _DEFAULT_PROVIDER
-    if not name or name not in _PROVIDERS:
-        return None, None, None
-    p = _PROVIDERS[name]
-    return p.get("base_url"), p.get("api_key"), p.get("model")
-
-
-# ---------- 配置（env 可覆盖）----------
-# 支持通用环境变量名（IMAGE_API_*）和旧版米醋变量名（MICU_*），通用优先
-DEFAULT_BASEURL = os.environ.get("IMAGE_API_BASEURL") or os.environ.get("MICU_BASEURL", "https://www.micuapi.ai")
-API_KEY = os.environ.get("IMAGE_API_KEY") or os.environ.get("MICU_API_KEY", "")
-DEFAULT_MODEL = os.environ.get("IMAGE_API_MODEL") or os.environ.get("MICU_MODEL", "gpt-image-2")
-# 默认 trust_env=False（不走 shell 代理）。设 MICU_USE_SHELL_PROXY=1 或 IMAGE_API_USE_PROXY=1 启用。
-_TRUST_ENV = (
-    os.environ.get("IMAGE_API_USE_PROXY", "").strip() in ("1", "true", "yes")
-    or os.environ.get("MICU_USE_SHELL_PROXY", "").strip() in ("1", "true", "yes")
+# ---------- 从 internal package re-export (语义零漂移) ----------
+from micu_image_mcp.config import (
+    _LOCK_BACKEND, _FILE_LOCK_AVAILABLE,
+    _CONFIG_PATH, _PROVIDERS, _DEFAULT_PROVIDER, _CONFIG_SAVE_DIR,
+    _tolerant_json_repair, _load_config, _resolve_provider,
+    DEFAULT_BASEURL, API_KEY, DEFAULT_MODEL,
+    GROK_BASEURL, GROK_API_KEY, XAI_MODEL, GROK_SIZE_MODE,
+    _TRUST_ENV, _SAVE_ROOT, _SAVE_DIR_SOURCE, DEFAULT_SAVE_DIR,
+    PRO_MODEL, NONPRO_MODEL,
+    GROK_MODEL_ALIASES, GROK_AVAILABLE_MODELS,
+    GROK_ASPECT_RATIO_CHOICES, GROK_SIZE_MODES,
+    HIGH_RES_EDGE, EDITS_MAX_EDGE,
+    VALID_SIZES_1K, VALID_SIZES_2K, VALID_SIZES_4K,
+    MAX_N, MIN_SIZE_EDGE, MAX_SIZE_EDGE, SIZE_ALIGNMENT,
+    MAX_INPUT_FILE_BYTES, MAX_TOTAL_INPUT_BYTES, MAX_RESPONSE_BYTES,
+    _SAFE_BASENAME_RE,
+    RETRYABLE_STATUS, RETRY_AFTER_STATUSES, BIG_SIZE_FAIL_FAST_STATUS,
+    MAX_RETRY_AFTER_SECONDS, NETWORK_RETRY_DELAY_SECONDS,
+    SMALL_RETRY_DELAYS_SECONDS, BIG_RETRY_DELAY_SECONDS, RETRY_JITTER_SECONDS,
 )
-
-# save_dir 的安全根目录：tool 调用方无论传什么 save_dir，都不能写到此根之外。
-# 优先级：config.json save_dir > MICU_SAVE_DIR_ROOT > MICU_SAVE_DIR > 默认（~/Pictures/micu-out）
-# 单一字段 save_dir 同时作为 _SAVE_ROOT（沙箱）与 DEFAULT_SAVE_DIR（默认落盘目录）。
-_SAVE_DIR_SOURCE: str  # "config" | "env_root" | "env_dir" | "default"
-
-
-def _resolve_initial_save_dir() -> tuple[Path, str]:
-    """解析启动期 save_dir，返回 (绝对路径, 来源标签)。"""
-    if _CONFIG_SAVE_DIR:
-        return Path(_CONFIG_SAVE_DIR).expanduser().resolve(), "config"
-    env_root = os.environ.get("MICU_SAVE_DIR_ROOT")
-    if env_root:
-        return Path(env_root).expanduser().resolve(), "env_root"
-    env_dir = os.environ.get("MICU_SAVE_DIR")
-    if env_dir:
-        return Path(env_dir).expanduser().resolve(), "env_dir"
-    return (Path.home() / "Pictures" / "micu-out").resolve(), "default"
-
-
-_SAVE_ROOT, _SAVE_DIR_SOURCE = _resolve_initial_save_dir()
-
-# DEFAULT_SAVE_DIR 与 _SAVE_ROOT 同源，避免 _resolve_save_dir 把默认目录重定向到 root
-# 而对用户静默生效。tool 参数 save_dir 仍可指定 root 之内任意子目录。
-DEFAULT_SAVE_DIR = _SAVE_ROOT
-
-PRO_MODEL = "gpt-image-2-pro"
-NONPRO_MODEL = "gpt-image-2"
-
-# 网页里实测出的阈值：max edge ≥1600 视为 2K/4K，必须走 pro，且图生图绕开 /v1/images/edits
-HIGH_RES_EDGE = 1600
-# 图生图代理后端实测：≥2K 全部 503/524，仅 1K 可用
-EDITS_MAX_EDGE = 1536
-
-VALID_SIZES_1K = {"1024x1024", "1280x720", "720x1280", "1024x1536", "1536x1024"}
-# 注意：1920×1080 / 1080×1920 (2.07MP) 名义上 2K，但 ≤2.25MP 会被 origin 压到 ~1.57MP，
-# 不列入"严格 1:1"推荐。想要真 2K 横屏请用 2048×1152。
-VALID_SIZES_2K = {"2048x2048", "2048x1152", "1152x2048"}
-VALID_SIZES_4K = {"3840x2160", "2160x3840"}
-
-# 大小限制
-MAX_N = 10
-MIN_SIZE_EDGE = 256
-MAX_SIZE_EDGE = 4096
-SIZE_ALIGNMENT = 8  # 米醋实测接受 8 倍数（1080/720 通过，1500 等非 8 倍 400）
-
-MAX_INPUT_FILE_BYTES = 4 * 1024 * 1024     # 单张输入图 4MB
-MAX_TOTAL_INPUT_BYTES = 8 * 1024 * 1024    # 多图总和 8MB（base64 后约 11MB，逼近代理上限）
-MAX_RESPONSE_BYTES = 25 * 1024 * 1024      # 单张输出图最大 25MB（4K 实测最高 ~12MB）
-
-# 安全 basename 字符集（保留点号给扩展名等）
-_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9_\-.]+$")
-
-
-# ---------- 工具函数 ----------
-
-def _parse_size(size: str) -> tuple[int, int] | None:
-    m = re.match(r"^(\d+)x(\d+)$", size.strip().lower())
-    return (int(m.group(1)), int(m.group(2))) if m else None
-
-
-def _max_edge(size: str) -> int:
-    p = _parse_size(size)
-    return max(p) if p else 0
-
-
-def _size_tier(size: str) -> str:
-    e = _max_edge(size)
-    if e == 0:
-        return "unknown"
-    if e < 1024:
-        return "small"
-    if e < 1600:
-        return "1k"
-    if e < 3000:
-        return "2k"
-    return "4k"
-
-
-def _reject_4k_with_reference(size: str, tool: str) -> str | None:
-    """≥4K image_edit / image_multi_reference 在米醋后端稳定 > 120s，撞 CF Proxy Read Timeout (524)；入口直接拒。
-
-    image_generate 4K 是无参考的纯文生图，~50-80s 能过，不在此拦截范围。
-    """
-    if _size_tier(size) != "4k":
-        return None
-    return (
-        f"size={size} (4K) 在 {tool} 已禁用：origin 处理 4K + 参考图稳定 > 120s，"
-        f"撞 Cloudflare Proxy Read Timeout 物理上限。请改用 2K："
-        f'横屏 "2048x1152" / 竖屏 "1152x2048" / 方形 "2048x2048"。'
-        f'若必须 4K，可两步法：先 1K/2K 出综合图 → 再用 image_generate(size="3840x2160") '
-        f"描述同场景升 4K（人物 ID 不保证一致）。"
-    )
-
-
-def _resolve_model(requested_model: str | None, size: str) -> tuple[str, list[str]]:
-    """根据 size 自动选 model；返回 (effective_model, notes)."""
-    notes: list[str] = []
-    tier = _size_tier(size)
-    model = requested_model or DEFAULT_MODEL
-    if tier in ("2k", "4k") and "pro" not in model.lower():
-        notes.append(f"size={size} ({tier}) 仅 pro 支持，已自动切到 {PRO_MODEL}")
-        model = PRO_MODEL
-    return model, notes
-
-
-def _bypass_edits(model: str, size: str) -> bool:
-    """pro + ≥1600 边长，图生图必须绕开 /v1/images/edits（代理会压回 1.57MP）."""
-    return "pro" in model.lower() and _max_edge(size) >= HIGH_RES_EDGE
-
-
-# ---------- validation helpers（GPT 审查 + 用户实测发现的 bug 修复）----------
-
-def _validate_size(size: str | None, *, allow_none: bool = True) -> tuple[str | None, str | None]:
-    """校验 size 字段。返回 (cleaned_size, error_message)；error 非 None 表示拒绝。
-
-    规则：
-      - None 允许（image_generate 走 prompt 推断兜底）
-      - 必须形如 "WxH"，W/H 都为正整数
-      - W/H 都在 [256, 4096]
-      - W/H 必须是 8 的倍数（米醋实测约束）
-    """
-    if size is None:
-        if allow_none:
-            return None, None
-        return None, "size 不能为 None（此 tool 必须传明确 size）"
-    if not isinstance(size, str):
-        return None, f"size 必须是字符串，收到 {type(size).__name__}"
-    s = size.strip().lower()
-    m = re.match(r"^(\d+)x(\d+)$", s)
-    if not m:
-        return None, f"size 格式错误：必须是 'WxH'（如 '1024x1024'），收到 {size!r}"
-    w, h = int(m.group(1)), int(m.group(2))
-    if w <= 0 or h <= 0:
-        return None, f"size W/H 必须为正数，收到 {size}"
-    if w < MIN_SIZE_EDGE or h < MIN_SIZE_EDGE:
-        return None, f"size 边长太小（最小 {MIN_SIZE_EDGE}），收到 {size}"
-    if w > MAX_SIZE_EDGE or h > MAX_SIZE_EDGE:
-        return None, f"size 边长太大（最大 {MAX_SIZE_EDGE}），收到 {size}"
-    if w % SIZE_ALIGNMENT != 0 or h % SIZE_ALIGNMENT != 0:
-        return None, f"size W/H 必须是 {SIZE_ALIGNMENT} 的倍数（米醋代理约束），收到 {size}"
-    return f"{w}x{h}", None
-
-
-def _validate_n(n: int) -> str | None:
-    """校验张数。返回 None 表示合法，否则返回错误描述。"""
-    if not isinstance(n, int) or isinstance(n, bool):
-        return f"n 必须是整数，收到 {type(n).__name__}"
-    if n < 1:
-        return f"n 必须 ≥ 1，收到 {n}"
-    if n > MAX_N:
-        return f"n 必须 ≤ {MAX_N}，收到 {n}（防止意外 burn quota）"
-    return None
-
-
-def _safe_basename(name: str | None) -> str | None:
-    """剥掉所有路径分量，限制安全字符集；非法返回 None。"""
-    if name is None:
-        return None
-    if not isinstance(name, str) or not name.strip():
-        return None
-    only = Path(name).name
-    if only != name:
-        return None  # 含 / 或 \ 直接拒
-    if ".." in only or only.startswith("."):
-        return None
-    if not _SAFE_BASENAME_RE.match(only):
-        return None
-    if len(only) > 100:
-        return None
-    return only
-
-
-def _resolve_save_dir(save_dir: str | None) -> tuple[Path | None, str | None]:
-    """save_dir 限定在 _SAVE_ROOT 之下。返回 (resolved_dir, error_message)。"""
-    try:
-        _SAVE_ROOT.mkdir(parents=True, exist_ok=True)
-    except Exception as e:  # noqa: BLE001
-        return None, f"无法创建 save root {_SAVE_ROOT}: {e}"
-    if save_dir is None:
-        # 默认用环境变量 DEFAULT_SAVE_DIR；如果它在 _SAVE_ROOT 内就用，否则用 root 本身
-        try:
-            DEFAULT_SAVE_DIR.expanduser().resolve().relative_to(_SAVE_ROOT)
-            return DEFAULT_SAVE_DIR.expanduser().resolve(), None
-        except (ValueError, OSError):
-            return _SAVE_ROOT, None
-    p = Path(save_dir).expanduser()
-    try:
-        resolved = p.resolve()
-        resolved.relative_to(_SAVE_ROOT)
-    except (ValueError, OSError):
-        return None, (
-            f"save_dir 必须在安全根目录 {_SAVE_ROOT} 之下；收到 {save_dir!r}。"
-            f"留空让 MCP 用默认目录，或先把 MICU_SAVE_DIR_ROOT 改到你想要的位置。"
-        )
-    return resolved, None
-
-
-def _validate_image_bytes(raw: bytes, label: str = "image") -> str | None:
-    """通过 magic bytes 校验是 PNG/JPEG/WebP/GIF；返回 None 合法，否则错误描述。"""
-    if not raw or len(raw) < 16:
-        return f"{label} 太小（{len(raw) if raw else 0} 字节），不像合法图片"
-    # PNG
-    if raw[:8] == b"\x89PNG\r\n\x1a\n":
-        return None
-    # JPEG
-    if raw[:3] == b"\xff\xd8\xff":
-        return None
-    # WebP
-    if raw[:4] == b"RIFF" and len(raw) >= 12 and raw[8:12] == b"WEBP":
-        return None
-    # GIF
-    if raw[:6] in (b"GIF87a", b"GIF89a"):
-        return None
-    return f"{label} 不是 PNG/JPEG/WebP/GIF（前 16 字节: {raw[:16]!r}）"
-
-
-def _validate_image_path(image_path: str, label: str = "image_path") -> tuple[Path, bytes, str, str | None]:
-    """读图 + 校验（大小 + magic）。返回 (path, bytes, mime, error_message)。
-    error 非 None 时其他字段不可用。
-    """
-    err: str | None = None
-    p = Path(image_path).expanduser()
-    if not p.is_file():
-        return p, b"", "", f"{label} 不存在: {p}"
-    try:
-        sz = p.stat().st_size
-    except OSError as e:
-        return p, b"", "", f"{label} 无法 stat: {e}"
-    if sz > MAX_INPUT_FILE_BYTES:
-        return p, b"", "", (
-            f"{label} 文件 {sz/1024/1024:.1f}MB 超过单文件上限 "
-            f"{MAX_INPUT_FILE_BYTES/1024/1024:.0f}MB；请先压缩"
-        )
-    try:
-        raw = p.read_bytes()
-    except OSError as e:
-        return p, b"", "", f"{label} 读取失败: {e}"
-    err = _validate_image_bytes(raw, label)
-    if err:
-        return p, raw, "", err
-    # 重型校验：能否真解出宽高（防只有头的伪文件 / 截断文件）
-    actual = _detect_actual_size(raw)
-    if actual is None:
-        return p, raw, "", (
-            f"{label} 头部像图片，但解析不出宽高（可能截断、损坏或伪造）"
-        )
-    if actual[0] < 16 or actual[1] < 16:
-        return p, raw, "", f"{label} 尺寸 {actual[0]}x{actual[1]} 太小，不像正常图片"
-    # 由 magic 决定 mime（不再信扩展名）
-    if raw[:8] == b"\x89PNG\r\n\x1a\n":
-        mime = "image/png"
-    elif raw[:3] == b"\xff\xd8\xff":
-        mime = "image/jpeg"
-    elif raw[:4] == b"RIFF":
-        mime = "image/webp"
-    else:
-        mime = "image/gif"
-    return p, raw, mime, None
-
-
-def _png_color_type(raw: bytes) -> int | None:
-    """PNG IHDR 第 9 字节 (offset 25 from file start) 是 color type。
-
-    color type 编码：
-      0 = 灰度        2 = RGB         3 = 调色板
-      4 = 灰度+alpha  6 = RGB+alpha
-    含 alpha 通道：4 或 6。
-    """
-    if len(raw) < 26 or raw[:8] != b"\x89PNG\r\n\x1a\n":
-        return None
-    return raw[25]
-
-
-def _validate_mask_against_image(
-    mask_raw: bytes,
-    image_size: tuple[int, int],
-) -> str | None:
-    """mask 必须满足：PNG + 与原图同尺寸 + 含 alpha 通道。"""
-    if mask_raw[:8] != b"\x89PNG\r\n\x1a\n":
-        return "mask_path 必须是 PNG（OpenAI 规范要求 alpha 通道）"
-    mask_size = _detect_actual_size(mask_raw)
-    if mask_size is None:
-        return "mask PNG 头损坏，解析不出尺寸"
-    if mask_size != image_size:
-        return (
-            f"mask 尺寸 {mask_size[0]}x{mask_size[1]} 必须与原图 "
-            f"{image_size[0]}x{image_size[1]} 一致"
-        )
-    color_type = _png_color_type(mask_raw)
-    if color_type not in (4, 6):
-        type_desc = {0: "灰度", 2: "RGB", 3: "调色板"}.get(color_type, f"未知 ({color_type})")
-        return (
-            f"mask PNG color_type={color_type}（{type_desc}），缺 alpha 通道；"
-            f"必须用 GA(4) 或 RGBA(6) 格式，alpha=0 标记编辑区"
-        )
-    return None
-
-
-def _default_basename(prefix: str) -> str:
-    """ns 时间戳避免秒级冲突。"""
-    return f"{prefix}_{time.time_ns()}"
-
-
-def _detect_actual_size(raw: bytes) -> tuple[int, int] | None:
-    """从原始字节里读 PNG/JPEG/WebP 的实际像素尺寸，不依赖 PIL。"""
-    if len(raw) < 24:
-        return None
-    # PNG: 8B 签名 + IHDR (length=13) + 'IHDR' + width(4B) + height(4B)
-    if raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
-        w = int.from_bytes(raw[16:20], "big")
-        h = int.from_bytes(raw[20:24], "big")
-        return w, h
-    # JPEG: 扫 SOFn marker
-    if raw[:3] == b"\xff\xd8\xff":
-        i = 2
-        while i < len(raw) - 9:
-            if raw[i] != 0xFF:
-                i += 1
-                continue
-            marker = raw[i + 1]
-            i += 2
-            if marker in (0xD8, 0xD9):
-                continue
-            if 0xD0 <= marker <= 0xD7:
-                continue
-            seg_len = int.from_bytes(raw[i:i + 2], "big")
-            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
-                          0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                h = int.from_bytes(raw[i + 3:i + 5], "big")
-                w = int.from_bytes(raw[i + 5:i + 7], "big")
-                return w, h
-            i += seg_len
-        return None
-    # WebP VP8/VP8L/VP8X
-    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        chunk = raw[12:16]
-        if chunk == b"VP8 ":
-            w = int.from_bytes(raw[26:28], "little") & 0x3FFF
-            h = int.from_bytes(raw[28:30], "little") & 0x3FFF
-            return w, h
-        if chunk == b"VP8L":
-            b1, b2, b3, b4 = raw[21], raw[22], raw[23], raw[24]
-            w = ((b2 & 0x3F) << 8 | b1) + 1
-            h = ((b4 & 0x0F) << 10 | b3 << 2 | (b2 & 0xC0) >> 6) + 1
-            return w, h
-        if chunk == b"VP8X":
-            w = (raw[24] | raw[25] << 8 | raw[26] << 16) + 1
-            h = (raw[27] | raw[28] << 8 | raw[29] << 16) + 1
-            return w, h
-    return None
-
-
-class ImageSaveError(Exception):
-    """落盘前校验失败（响应过大 / 不是合法图片 / 路径越界）。"""
-
-
-async def _save_validated_bytes(raw: bytes, save_dir: Path, basename: str, *, source_label: str) -> tuple[Path, tuple[int, int] | None, int]:
-    """统一落盘逻辑：校验大小 + magic + 路径安全 + 防覆盖。
-
-    返回 (path, actual_size, size_bytes)。size_bytes 直接用 len(raw) 而非额外 stat()。
-    write_bytes 走 asyncio.to_thread 避免 4K 12MB 落盘阻塞事件循环。
-    """
-    if len(raw) > MAX_RESPONSE_BYTES:
-        raise ImageSaveError(
-            f"{source_label} 响应 {len(raw)/1024/1024:.1f}MB 超过单图上限 "
-            f"{MAX_RESPONSE_BYTES/1024/1024:.0f}MB；可能是代理返回了错误内容"
-        )
-    err = _validate_image_bytes(raw, source_label)
-    if err:
-        raise ImageSaveError(err)
-    # 由 magic 决定 ext
-    if raw[:8] == b"\x89PNG\r\n\x1a\n":
-        ext = "png"
-    elif raw[:3] == b"\xff\xd8\xff":
-        ext = "jpg"
-    elif raw[:6] in (b"GIF87a", b"GIF89a"):
-        ext = "gif"
-    elif raw[:4] == b"RIFF":
-        ext = "webp"
-    else:
-        ext = "png"  # 不该到这（_validate_image_bytes 应已拒）
-
-    save_dir.mkdir(parents=True, exist_ok=True)
-    # 防覆盖：基础路径已存在则追加 _2 _3 …
-    path = save_dir / f"{basename}.{ext}"
-    counter = 2
-    while path.exists():
-        path = save_dir / f"{basename}_{counter}.{ext}"
-        counter += 1
-        if counter > 1000:
-            raise ImageSaveError(f"basename 冲突过多：{basename}")
-    # 安全确认：path 必须在 save_dir 之下
-    try:
-        path.resolve().relative_to(save_dir.resolve())
-    except ValueError as e:
-        raise ImageSaveError(f"落盘路径越界: {path}") from e
-    await asyncio.to_thread(path.write_bytes, raw)
-    return path, _detect_actual_size(raw), len(raw)
-
-
-async def _save_image_b64(b64: str, save_dir: Path, basename: str) -> tuple[Path, tuple[int, int] | None, int]:
-    try:
-        # 大图 base64 解码（4K 16MB → 12MB）走 to_thread，避免 30-50ms 事件循环阻塞
-        raw = await asyncio.to_thread(base64.b64decode, b64, validate=False)
-    except Exception as e:  # noqa: BLE001
-        raise ImageSaveError(f"base64 解码失败: {e}") from e
-    return await _save_validated_bytes(raw, save_dir, basename, source_label="b64 响应")
-
-
-async def _save_image_url(url: str, save_dir: Path, basename: str) -> tuple[Path, tuple[int, int] | None, int]:
-    cx = _get_http_client()
-    # 用 stream 提前读 Content-Length 拒掉超大响应
-    async with cx.stream("GET", url, timeout=120.0) as r:
-        r.raise_for_status()
-        cl = r.headers.get("content-length")
-        if cl and cl.isdigit() and int(cl) > MAX_RESPONSE_BYTES:
-            raise ImageSaveError(
-                f"远端图 Content-Length={int(cl)/1024/1024:.1f}MB 超过 "
-                f"{MAX_RESPONSE_BYTES/1024/1024:.0f}MB 上限"
-            )
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in r.aiter_bytes():
-            total += len(chunk)
-            if total > MAX_RESPONSE_BYTES:
-                raise ImageSaveError(
-                    f"远端图实际下载 >{MAX_RESPONSE_BYTES/1024/1024:.0f}MB，已中断"
-                )
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-    return await _save_validated_bytes(raw, save_dir, basename, source_label=f"远端图 {url[:80]}")
-
-
-def _round_to_alignment(n: int) -> int:
-    """米醋代理实测 W/H 接受 8 的倍数（1080/720 等通过）。
-
-    OpenAI 官方文档说 16 倍数，但米醋代理更宽容；用 8 对齐既兼容常见视频尺寸（1920x1080 / 720）
-    又不会过度修正用户意图（不会把 1080 改成 1088）。
-    """
-    return max(16, round(n / 8) * 8)
-
-
-def _infer_size_from_prompt(prompt: str) -> tuple[str, str] | None:
-    """从 prompt 关键字推断 size。返回 (size_str, reason) 或 None（推断失败）。
-
-    优先级：明确像素 > K 缩写 > aspect 关键字 > 默认。
-    弱 LLM 兜底用；强 LLM 一般直接传 size 不走这里。
-    """
-    p = prompt.lower()
-
-    # 1) 明确像素 "1920x1080" / "1920×1080" / "3840 x 2160"
-    m = re.search(r"(\d{3,4})\s*[x×]\s*(\d{3,4})", p)
-    if m:
-        w, h = int(m.group(1)), int(m.group(2))
-        w16, h16 = _round_to_alignment(w), _round_to_alignment(h)
-        if w16 != w or h16 != h:
-            return f"{w16}x{h16}", f"prompt 含像素 {w}x{h}，对齐 8 倍数为 {w16}x{h16}"
-        return f"{w16}x{h16}", f"prompt 含明确像素 {w}x{h}"
-
-    # 2) aspect 与朝向
-    vertical_kw = ("9:16", "竖屏", "竖版", "vertical", "portrait", "phone wallpaper",
-                   "tiktok", "reels", "stories", "手机壁纸")
-    horizontal_kw = ("16:9", "横屏", "横版", "landscape", "widescreen", "desktop wallpaper",
-                     "wallpaper", "壁纸", "banner", "封面", "cover")
-    square_kw = ("正方形", "square", "avatar", "头像", "icon", "logo", "profile pic",
-                 "头像图", "图标")
-    poster_kw = ("poster", "海报", "2:3", "movie poster")
-    photo32_kw = ("3:2", "photograph", "照片")
-
-    is_vert = any(k in p for k in vertical_kw)
-    is_horiz = any(k in p for k in horizontal_kw)
-    is_square = any(k in p for k in square_kw)
-    is_poster = any(k in p for k in poster_kw)
-    is_photo32 = any(k in p for k in photo32_kw)
-
-    # 3) K 缩写（这些是 ≥2K 档，pro 模型，严格 1:1）
-    if re.search(r"\b4k\b|uhd|ultra[\s-]?hd|超高清", p):
-        return ("2160x3840", "prompt 含 4K 关键字 + 竖屏") if is_vert else \
-               ("3840x2160", "prompt 含 4K 关键字（默认横屏）")
-    if re.search(r"\b2k\b|1080p|full[\s-]?hd|\bfhd\b", p):
-        # 不选 1920×1080 / 1080×1920：≤2.25MP 会被 origin 压到 ~1.57MP；2048×1152 跨 2.25MP 阈值拿到真分辨率
-        return ("1152x2048", "prompt 含 2K/1080p 关键字 + 竖屏（用 1152×2048 跨 2.25MP 阈值，避开福利档降级）") if is_vert else \
-               ("2048x1152", "prompt 含 2K/1080p 关键字（默认横屏；用 2048×1152 跨 2.25MP 阈值，避开福利档降级）")
-    if re.search(r"720p|\bhd\b", p):
-        return ("720x1280", "prompt 含 720p 关键字 + 竖屏") if is_vert else \
-               ("1280x720", "prompt 含 720p 关键字")
-
-    # 4) 形状关键字（1K 档）
-    if is_square:
-        return "1024x1024", "prompt 含正方形/logo/头像关键字"
-    if is_poster:
-        return "1024x1536", "prompt 含海报/2:3 关键字"
-    if is_photo32:
-        return "1536x1024", "prompt 含照片/3:2 关键字"
-    if is_vert:
-        return "1024x1536", "prompt 含竖屏关键字（1K 默认）"
-    if is_horiz:
-        return "1536x1024", "prompt 含横屏关键字（1K 默认）"
-
-    return None
-
-
-def _parse_actual(s: str | None) -> tuple[int, int] | None:
-    if not s:
-        return None
-    m = re.match(r"^(\d+)x(\d+)$", s)
-    return (int(m.group(1)), int(m.group(2))) if m else None
-
-
-def _size_note(requested: str, actual: tuple[int, int] | None) -> str | None:
-    if not actual:
-        return None
-    p = _parse_size(requested)
-    if not p:
-        return None
-    rw, rh = p
-    aw, ah = actual
-    if (aw, ah) == (rw, rh):
-        return None
-    rmp = rw * rh / 1_000_000
-    amp = aw * ah / 1_000_000
-    # origin 把所有 ≤2.25MP 的请求统一处理到 ~1.57MP（看请求大小是放大还是压缩）
-    if rmp <= 2.25 and 1.3 <= amp <= 1.8:
-        if rmp <= 1.57:
-            return (
-                f"ℹ 实际 {aw}×{ah} ({amp:.2f}MP) > 请求 {rw}×{rh} ({rmp:.2f}MP)：米醋对 ≤2.25MP 的请求等比放大到 ~1.57MP（福利档）。"
-            )
-        return (
-            f"⚠ 实际 {aw}×{ah} ({amp:.2f}MP) < 请求 {rw}×{rh} ({rmp:.2f}MP)：米醋对 ≤2.25MP 的请求统一压到 ~1.57MP（福利档降级）。"
-            f"想拿到真分辨率请改用 ≥4MP 的 size（如 2048×1152、1152×2048、2048×2048、3840×2160）。"
-        )
-    return (
-        f"⚠ 实际 {aw}×{ah} ({amp:.2f}MP) ≠ 请求 {rw}×{rh} ({rmp:.2f}MP)；如非 chat 路径请检查模型与 size 是否匹配。"
-    )
-
-
-def _extract_image_payload(resp: dict | str) -> tuple[str | None, str | None]:
-    """从米醋响应里提取 (b64, url)；二者至少有一个。"""
-    if isinstance(resp, str):
-        return None, None
-    # /v1/images/generations & /v1/images/edits 标准格式
-    data = resp.get("data") if isinstance(resp, dict) else None
-    if isinstance(data, list) and data:
-        item = data[0]
-        if isinstance(item, dict):
-            if item.get("b64_json"):
-                return item["b64_json"], None
-            if item.get("url"):
-                return None, item["url"]
-    # /v1/chat/completions fallback：图嵌在 markdown ![](url) 或 base64
-    choices = resp.get("choices") if isinstance(resp, dict) else None
-    if isinstance(choices, list) and choices:
-        msg = (choices[0] or {}).get("message", {})
-        content = msg.get("content")
-        if isinstance(content, str):
-            m = re.search(r"!\[[^\]]*\]\((data:image/[^;]+;base64,([A-Za-z0-9+/=\s]+))\)", content)
-            if m:
-                return m.group(2).strip(), None
-            m = re.search(r"!\[[^\]]*\]\((https?://[^)]+)\)", content)
-            if m:
-                return None, m.group(1)
-            m = re.search(r"\b(https?://\S+\.(?:png|jpe?g|webp|gif))\b", content, re.I)
-            if m:
-                return None, m.group(1)
-    return None, None
-
-
-# ---------- HTTP 调用 + 重试 ----------
-
-@dataclass
-class Endpoint:
-    url: str
-    json_body: dict | None = None
-    multipart: dict | None = None  # {field_name: (filename, bytes, mime)}
-
-
-# 模块级共享 httpx.AsyncClient：复用 keepalive 连接，减少每次请求的 TLS handshake / DNS。
-# 5 并发场景（image_generate 1K N>1 / image_batch_edit）下每张省 100-300ms。
-# 懒初始化（构造本身 sync，但首次 .post() 时才会绑定到当前事件循环）。
-_HTTP_CLIENT: httpx.AsyncClient | None = None
-
-
-def _get_http_client() -> httpx.AsyncClient:
-    """返回模块级共享 client；首次调用时创建。
-
-    timeout 为 None（不设默认），由 caller 每次 .post() / .stream() 通过 timeout= 覆盖；
-    这样 generations(600s) 与 image url 下载(120s) 可共用同一池。
-    """
-    global _HTTP_CLIENT
-    if _HTTP_CLIENT is None:
-        _HTTP_CLIENT = httpx.AsyncClient(
-            timeout=None,
-            trust_env=_TRUST_ENV,
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=20),
-        )
-    return _HTTP_CLIENT
-
-
-async def _call_endpoint(ep: Endpoint, key: str, timeout: float = 600.0) -> tuple[int, str, dict[str, str]]:
-    """非 stream 调用。timeout 拉到 600s 给慢 origin 留余地（CF 120s 仍可能拦）。"""
-    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
-    cx = _get_http_client()
-    if ep.multipart is not None:
-        files = []
-        data = {}
-        for k, v in ep.multipart.items():
-            if isinstance(v, tuple) and len(v) == 3:
-                files.append((k, v))
-            else:
-                data[k] = v
-        r = await cx.post(ep.url, headers=headers, data=data, files=files, timeout=timeout)
-    else:
-        headers["Content-Type"] = "application/json"
-        r = await cx.post(ep.url, headers=headers, content=json.dumps(ep.json_body), timeout=timeout)
-    return r.status_code, r.text, {k.lower(): v for k, v in r.headers.items()}
-
-
-async def _call_endpoint_stream(ep: Endpoint, key: str, timeout: float = 600.0) -> tuple[int, str, dict[str, str]]:
-    """SSE stream 调用（chat/completions 专用）。把 delta.content 累加成完整 content，
-    再包装成与非 stream 等价的 chat completion JSON 结构返回，让上层 _extract_image_payload 复用。
-
-    关键：stream 模式下 CF 看到首字节就放行，不再撞 120s upstream timeout。
-    """
-    if ep.json_body is None or ep.multipart is not None:
-        # 只对 JSON body 端点开 stream
-        return await _call_endpoint(ep, key, timeout=timeout)
-    body = dict(ep.json_body)
-    body["stream"] = True
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Accept": "text/event-stream",
-        "Content-Type": "application/json",
-    }
-    full_content = ""
-    full_text_parts: list[str] = []
-    final_status = 0
-    last_finish: str | None = None
-    cx = _get_http_client()
-    try:
-        async with cx.stream("POST", ep.url, headers=headers, content=json.dumps(body), timeout=timeout) as r:
-            final_status = r.status_code
-            response_headers = {k.lower(): v for k, v in r.headers.items()}
-            if not (200 <= r.status_code < 300):
-                err_text = (await r.aread()).decode("utf-8", errors="replace")
-                return r.status_code, err_text, response_headers
-            async for raw_line in r.aiter_lines():
-                if not raw_line:
-                    continue
-                line = raw_line.strip()
-                full_text_parts.append(line)
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(payload)
-                except Exception:  # noqa: BLE001
-                    continue
-                # OpenAI chat stream: choices[0].delta.content / .tool_calls
-                choices = chunk.get("choices") if isinstance(chunk, dict) else None
-                if isinstance(choices, list) and choices:
-                    c0 = choices[0] or {}
-                    delta = c0.get("delta") or {}
-                    if isinstance(delta.get("content"), str):
-                        full_content += delta["content"]
-                    if c0.get("finish_reason"):
-                        last_finish = c0["finish_reason"]
-                # /v1/responses-style stream: { type:"response.output_text.delta", delta:"..." }
-                if isinstance(chunk, dict) and isinstance(chunk.get("delta"), str) and chunk.get("type", "").endswith(".delta"):
-                    full_content += chunk["delta"]
-    except httpx.HTTPError as e:
-        return 0, f"stream error: {e}", {}
-    # 包装成与非 stream chat completion 等价的 JSON
-    fake_resp = {
-        "choices": [{
-            "message": {"role": "assistant", "content": full_content},
-            "finish_reason": last_finish or "stop",
-        }],
-        "_stream_lines": len(full_text_parts),
-    }
-    return final_status or 200, json.dumps(fake_resp, ensure_ascii=False), response_headers
-
-
-RETRYABLE_STATUS = (0, 408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 527)
-RETRY_AFTER_STATUSES = {408, 409, 425, 429, 500, 502, 503, 504}
-BIG_SIZE_FAIL_FAST_STATUS = {524}
-MAX_RETRY_AFTER_SECONDS = 120.0
-NETWORK_RETRY_DELAY_SECONDS = 2.0
-SMALL_RETRY_DELAYS_SECONDS = (4.0, 8.0)
-BIG_RETRY_DELAY_SECONDS = 60.0
-RETRY_JITTER_SECONDS = 2.0
-
-
-def _parse_retry_after(headers: dict[str, str]) -> float | None:
-    """Parse Retry-After as seconds, clamped to a practical upper bound."""
-    value = (headers or {}).get("retry-after")
-    if not value:
-        return None
-    value = value.strip()
-    try:
-        seconds = float(value)
-    except ValueError:
-        try:
-            dt = parsedate_to_datetime(value)
-        except (TypeError, ValueError, IndexError, OverflowError):
-            return None
-        seconds = dt.timestamp() - time.time()
-    if seconds <= 0:
-        return 0.0
-    return min(seconds, MAX_RETRY_AFTER_SECONDS)
-
-
-def _retry_delay(
-    status: int,
-    headers: dict[str, str],
-    *,
-    attempt_index: int,
-    big_size_lock: bool,
-) -> float | None:
-    """Return delay before the next retry, or None if this status should not retry."""
-    if status not in RETRYABLE_STATUS:
-        return None
-    if big_size_lock and status in BIG_SIZE_FAIL_FAST_STATUS:
-        return None
-    if big_size_lock and attempt_index >= 1:
-        return None
-    if not big_size_lock and attempt_index >= len(SMALL_RETRY_DELAYS_SECONDS):
-        return None
-
-    retry_after = _parse_retry_after(headers) if status in RETRY_AFTER_STATUSES else None
-    if retry_after is not None:
-        return retry_after
-
-    if big_size_lock:
-        return BIG_RETRY_DELAY_SECONDS
-
-    return SMALL_RETRY_DELAYS_SECONDS[attempt_index] + random.uniform(0, RETRY_JITTER_SECONDS)
-
-
-def _append_retry_note(
-    notes_out: list[str] | None,
-    *,
-    status: int,
-    delay: float,
-    next_attempt: int,
-    text: str,
-) -> None:
-    if notes_out is None:
-        return
-    detail = _error_detail(text)
-    if detail:
-        detail = f"；原因：{detail}"
-    notes_out.append(f"HTTP {status} 可重试，等待 {delay:.1f}s 后第 {next_attempt} 次尝试{detail}")
-
-# ≥2K 在米醋 origin 走 pro 模型串行队列，单张渲染 ~50-80s。
-# 客户端并发 N 张时第 2 张就要排队等前一张，累积容易撞 CF 120s 硬上限 → 524 雪球。
-#
-# 双层锁：
-#   - 进程内 Semaphore(1)：同 MCP 进程内的并发请求快速本地排队，零系统调用。
-#   - 跨进程文件锁（POSIX flock）：多个 Claude Code / Codex 窗口各自 spawn 独立 MCP
-#     子进程时，让所有进程串行打 origin。多窗口开发是常态（用户实测 5 进程并发就撞 524）。
-# Lazy init：避免 module 导入期与 fastmcp event loop 不一致。
-_BIG_SIZE_LOCK: asyncio.Semaphore | None = None
-# 跨进程锁文件位置：固定 ~/.cache 下的 user-scoped 路径。
-# 不用 tempfile.gettempdir() 是因为 Mac launchd 给 GUI 进程的 TMPDIR 与 terminal 进程不同
-# (/var/folders/<hash>/T/ vs /tmp/...)，会让 GUI 启动的 Claude Code 与 terminal MCP 锁不同文件。
-_BIG_SIZE_FILE_LOCK_PATH = Path.home() / ".cache" / "image-generation-tool" / "bigsize.lock"
-
-
-def _get_big_size_lock() -> asyncio.Semaphore:
-    global _BIG_SIZE_LOCK
-    if _BIG_SIZE_LOCK is None:
-        _BIG_SIZE_LOCK = asyncio.Semaphore(1)
-    return _BIG_SIZE_LOCK
-
-
-def _acquire_big_size_file_lock_blocking() -> int:
-    """阻塞获取系统级跨进程锁；返回 fd，关 fd 即释放。
-
-    POSIX: fcntl.flock(LOCK_EX)，原生阻塞。
-    Windows: msvcrt.locking(LK_LOCK, 1)，单次阻塞超时 10s，循环直到拿到。
-    """
-    _BIG_SIZE_FILE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if _LOCK_BACKEND == "posix":
-        fd = os.open(str(_BIG_SIZE_FILE_LOCK_PATH), os.O_WRONLY | os.O_CREAT, 0o644)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
-    if _LOCK_BACKEND == "windows":
-        # msvcrt.locking 必须锁文件中实际存在的字节，先确保有 1 字节
-        fd = os.open(str(_BIG_SIZE_FILE_LOCK_PATH), os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-            os.lseek(fd, 0, os.SEEK_SET)
-            # LK_LOCK 单次阻塞 10s 后 raise；循环直到拿到
-            while True:
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                    return fd
-                except OSError:
-                    continue
-        except Exception:
-            os.close(fd)
-            raise
-    raise RuntimeError("file lock backend unavailable")
-
-
-def _release_big_size_file_lock(fd: int) -> None:
-    try:
-        if _LOCK_BACKEND == "posix":
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        elif _LOCK_BACKEND == "windows":
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-@asynccontextmanager
-async def _big_size_file_lock_async(notes_out: list[str] | None = None):
-    """跨进程串行 ≥2K 请求。Windows 无 fcntl 时退化为 no-op（仅进程内 Semaphore 生效）。
-
-    notes_out: 可选 list[str]，等锁 >2s 时附加排队 note 让多窗口排队对用户可见。
-    """
-    if not _FILE_LOCK_AVAILABLE:
-        yield
-        return
-    t0 = time.monotonic()
-    fd = await asyncio.to_thread(_acquire_big_size_file_lock_blocking)
-    wait_s = time.monotonic() - t0
-    if notes_out is not None and wait_s > 2.0:
-        notes_out.append(
-            f"等待跨进程 ≥2K 锁 {wait_s:.1f}s（其他 Claude Code / Codex 窗口同时在跑 ≥2K，已串行）"
-        )
-    try:
-        yield
-    finally:
-        await asyncio.to_thread(_release_big_size_file_lock, fd)
-
-
-async def _call_with_retry(
-    ep: Endpoint,
-    key: str,
-    retry_pro: bool,
-    stream: bool = False,
-    big_size_lock: bool = False,
-    notes_out: list[str] | None = None,
-) -> tuple[int, str]:
-    """pro 模型代理端瞬时限流多；stream=True 时 chat 走 SSE。
-
-    所有调用包在 try/except 里：httpx 网络层异常（ReadError/ConnectError 等）转成 status=0 让重试逻辑接住。
-
-    重试分两层：
-      - 网络层异常（status==0）：连接根本没建立，无条件给 1 次免费重试（与 retry_pro 无关），
-        2s 退避覆盖瞬时 DNS/TLS 抖动。
-      - 上游 5xx / 429 / 408 / CF 5xx：仅在 retry_pro=True（pro 模型 或 size tier ∈ {2k, 4k}）
-        时退避重试。优先尊重 Retry-After；否则 1K 用 4s / 8s + jitter 两次，≥2K 用 60s 单次。
-
-    big_size_lock=True：整个调用（含网络层 + 上游重试）包在双层锁内：
-      1) 进程内 Semaphore(1)：同 MCP 进程并发请求本地排队（零系统调用）。
-      2) 跨进程 flock：多窗口 / 多 Claude Code 会话时所有 MCP 子进程共享一把
-         系统级 advisory lock，整机任意时刻只有一个 ≥2K 请求打到 origin。
-    """
-    caller = _call_endpoint_stream if stream else _call_endpoint
-
-    async def _attempt() -> tuple[int, str, dict[str, str]]:
-        try:
-            return await caller(ep, key)
-        except Exception as e:  # noqa: BLE001
-            return 0, f"{type(e).__name__}: {e}", {}
-
-    async def _run() -> tuple[int, str]:
-        status, text, headers = await _attempt()
-        attempt_number = 1
-
-        # 网络层瞬抖：无条件 1 次免费重试（独立于 retry_pro 预算）。
-        if status == 0:
-            _append_retry_note(
-                notes_out,
-                status=status,
-                delay=NETWORK_RETRY_DELAY_SECONDS,
-                next_attempt=attempt_number + 1,
-                text=text,
-            )
-            await asyncio.sleep(NETWORK_RETRY_DELAY_SECONDS)
-            status, text, headers = await _attempt()
-            attempt_number += 1
-
-        if not retry_pro:
-            return status, text
-
-        retry_attempt = 0
-        while not (200 <= status < 300):
-            delay = _retry_delay(
-                status,
-                headers,
-                attempt_index=retry_attempt,
-                big_size_lock=big_size_lock,
-            )
-            if delay is None:
-                break
-            _append_retry_note(
-                notes_out,
-                status=status,
-                delay=delay,
-                next_attempt=attempt_number + 1,
-                text=text,
-            )
-            await asyncio.sleep(delay)
-            retry_attempt += 1
-            status, text, headers = await _attempt()
-            attempt_number += 1
-
-        return status, text
-
-    if big_size_lock:
-        async with _get_big_size_lock():                            # 进程内
-            async with _big_size_file_lock_async(notes_out):        # 跨进程
-                return await _run()
-    return await _run()
-
-
-def _parse_response(text: str) -> dict | str:
-    try:
-        return json.loads(text)
-    except Exception:  # noqa: BLE001
-        return text
-
-
-def _error_detail(text: str) -> str:
-    try:
-        j = json.loads(text)
-        if isinstance(j, dict):
-            err = j.get("error")
-            if isinstance(err, dict) and err.get("message"):
-                return str(err["message"])[:400]
-            if j.get("message"):
-                return str(j["message"])[:400]
-        return text[:400]
-    except Exception:  # noqa: BLE001
-        return (text or "")[:400]
+from micu_image_mcp.sizes import (
+    _parse_size, _max_edge, _size_tier, _grok_size_mode,
+    _validate_size, _validate_grok_size, _validate_n,
+    _round_to_alignment, _parse_actual,
+)
+from micu_image_mcp.routing import (
+    _is_grok_model, _reject_4k_with_reference,
+    _resolve_model, _bypass_edits,
+    _size_note, _grok_aspect_ratio, _grok_resolution,
+    _infer_size_from_prompt,
+)
+from micu_image_mcp.io_safety import (
+    _safe_basename, _resolve_save_dir,
+    _validate_image_bytes, _validate_image_path,
+    _png_color_type, _validate_mask_against_image,
+    _default_basename, _detect_actual_size,
+)
+from micu_image_mcp.locks import (
+    _BIG_SIZE_FILE_LOCK_PATH,
+    _get_big_size_lock,
+    _acquire_big_size_file_lock_blocking,
+    _release_big_size_file_lock,
+    _big_size_file_lock_async,
+)
+from micu_image_mcp.extract import (
+    _parse_response, _error_detail,
+    _extract_image_payload, _extract_image_payloads,
+)
+from micu_image_mcp.http_client import (
+    Endpoint,
+    _get_http_client,
+    _call_endpoint, _call_endpoint_stream,
+    _parse_retry_after, _retry_delay, _append_retry_note,
+    _call_with_retry,
+)
+from micu_image_mcp.save import (
+    ImageSaveError,
+    _normalized_image_bytes_sync, _maybe_normalize_image_bytes,
+    _save_validated_bytes, _save_image_b64, _save_image_url,
+    _save_first_payload_from_response,
+)
 
 
 # ---------- MCP 主体 ----------
@@ -1123,6 +112,19 @@ def _resolve_connection(
     return key, url, eff_model
 
 
+def _get_grok_key(override: str | None) -> str:
+    key = (override or "").strip() or GROK_API_KEY
+    if not key:
+        raise RuntimeError(
+            "未配置 Grok API key。请设置 MICU_GROK_API_KEY 环境变量，或在调用时传 api_key 参数。"
+        )
+    return key
+
+
+def _get_grok_baseurl() -> str:
+    return GROK_BASEURL
+
+
 @mcp.tool()
 async def image_generate(
     prompt: str,
@@ -1142,7 +144,7 @@ async def image_generate(
     [WHEN TO USE]
       - 用户要"画 / 生成 / 创建一张图"且没有提供任何参考图 → 用此 tool。
       - 如果用户提供了 1 张参考图要"修改 / 编辑 / 替换某部分" → 改用 image_edit。
-      - 如果用户提供了多张参考图要"按它们的风格画一张新的" → 暂未支持（image_multi_reference 路线），可用 image_edit 多次接力。
+      - 如果用户提供了多张参考图要"按它们的风格画一张新的" → 用 image_multi_reference。
       - 如果不知道怎么选 size：先调 server_info() 看 recommended_sizes。
 
     [SIZE 选取建议]
@@ -1231,7 +233,11 @@ async def image_generate(
         else:
             size = "1024x1024"
             inferred_note = "size=None → 无关键字命中，用默认 1024x1024"
-    cleaned_size, size_err = _validate_size(size, allow_none=False)
+    use_grok = _is_grok_model(model or DEFAULT_MODEL)
+    if use_grok:
+        cleaned_size, size_err = _validate_grok_size(size, allow_none=False)
+    else:
+        cleaned_size, size_err = _validate_size(size, allow_none=False)
     if size_err:
         return {"ok": False, "error": size_err, "errors": [size_err]}
     size = cleaned_size  # type: ignore[assignment]
@@ -1239,12 +245,115 @@ async def image_generate(
     eff_model, notes = _resolve_model(model, size)
     if inferred_note:
         notes.insert(0, inferred_note)
+    use_grok = _is_grok_model(eff_model)
+    if use_grok:
+        key = _get_grok_key(api_key)
+        baseurl = _get_grok_baseurl()
+        if n > 1:
+            notes.append(f"Grok 路径保留请求的 n={n}")
+    else:
+        key = _get_key(api_key)
+        baseurl = _get_baseurl()
     tier = _size_tier(size)
-    if tier in ("2k", "4k") and n > 1:
+    if not use_grok and tier in ("2k", "4k") and n > 1:
         notes.append(f"{tier.upper()} 强制 N=1，已忽略请求的 n={n}")
         n = 1
     is_pro = "pro" in eff_model.lower()
     stem = safe_stem or _default_basename("gen")
+
+    if use_grok:
+        if tier == "4k":
+            notes.append(f"Grok 路径仅支持 1K / 2K，已将 size={size} 映射到 resolution=2k")
+        size_mode = _grok_size_mode()
+        if size_mode == "backend":
+            notes.append("Grok 尺寸模式 MICU_GROK_SIZE_MODE=backend：保留后端原始像素。")
+        else:
+            notes.append(
+                f"Grok 后端只按 resolution/aspect_ratio 生成；保存前会按 MICU_GROK_SIZE_MODE={size_mode} "
+                f"本地归一化到请求 size={size}。"
+            )
+        aspect_ratio = _grok_aspect_ratio(size)
+        if aspect_ratio == "auto":
+            notes.append(f"Grok 路径对 size={size} 的比例未找到精确匹配，已使用 auto")
+        grok_ep = Endpoint(
+            url=f"{baseurl}/v1/images/generations",
+            json_body={
+                "model": eff_model,
+                "prompt": prompt,
+                "n": n,
+                "resolution": _grok_resolution(size),
+                "aspect_ratio": aspect_ratio,
+                "response_format": "b64_json",
+            },
+        )
+        status, text = await _call_with_retry(
+            grok_ep, key, retry_pro=True, stream=False,
+            big_size_lock=False, notes_out=notes,
+        )
+        if not (200 <= status < 300):
+            return {
+                "ok": False,
+                "error": f"HTTP {status}: {_error_detail(text)}",
+                "errors": [f"HTTP {status}: {_error_detail(text)}"],
+                "model": eff_model,
+                "size": size,
+                "requested_n": n,
+                "notes": notes,
+            }
+
+        resp = _parse_response(text)
+        payloads = _extract_image_payloads(resp)
+        saved: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for idx, (b64, url) in enumerate(payloads[:n]):
+            try:
+                if b64:
+                    p, actual, size_bytes = await _save_image_b64(
+                        b64,
+                        out_dir,
+                        f"{stem}_{idx + 1}",
+                        normalize_size=size,
+                        normalize_mode=size_mode,
+                        notes=notes,
+                        normalize_label="Grok 文生图",
+                    )
+                elif url:
+                    p, actual, size_bytes = await _save_image_url(
+                        url,
+                        out_dir,
+                        f"{stem}_{idx + 1}",
+                        normalize_size=size,
+                        normalize_mode=size_mode,
+                        notes=notes,
+                        normalize_label="Grok 文生图",
+                    )
+                else:
+                    errors.append(f"#{idx + 1} 响应里未找到图片")
+                    continue
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"#{idx + 1} 保存失败: {e}")
+                continue
+            entry: dict[str, Any] = {
+                "index": idx + 1,
+                "path": str(p.resolve()),
+                "size_bytes": size_bytes,
+            }
+            if actual:
+                entry["actual_size"] = f"{actual[0]}x{actual[1]}"
+                entry["actual_megapixels"] = round(actual[0] * actual[1] / 1_000_000, 2)
+                sn = _size_note(size, actual)
+                if sn and sn not in notes:
+                    notes.append(sn)
+            saved.append(entry)
+        return {
+            "ok": bool(saved),
+            "model": eff_model,
+            "size": size,
+            "requested_n": n,
+            "saved": saved,
+            "errors": errors,
+            "notes": notes,
+        }
 
     # 实测：generations 端点对所有 size 都尊重宽高比；
     #   - ≤2.25MP 请求被代理统一处理到 ~1.57MP（≤1.57MP 是等比放大福利；1.57~2.25MP 是压缩降级，如 1920×1080→1672×941）
@@ -1419,7 +528,7 @@ async def image_edit(
         ok (bool): 是否成功。
         model (str): 实际用的模型。
         size (str): 请求 size。
-        used_fallback (bool): True 表示主端点失败已切换到 chat/completions（fallback 下 size 可能不生效）。
+        used_fallback (bool): True 表示主端点失败已切换到 chat/completions（仅 1K 可能触发）。
         saved (dict): { path, size_bytes, actual_size, actual_megapixels }。
         notes (list[str]): 决策与提示。
 
@@ -1445,11 +554,15 @@ async def image_edit(
     # === 入口校验 ===
     if not isinstance(prompt, str) or not prompt.strip():
         return {"ok": False, "error": "prompt 不能为空", "errors": ["prompt 不能为空"]}
-    cleaned_size, size_err = _validate_size(size, allow_none=False)
+    use_grok_request = _is_grok_model(model or DEFAULT_MODEL)
+    if use_grok_request:
+        cleaned_size, size_err = _validate_grok_size(size, allow_none=False)
+    else:
+        cleaned_size, size_err = _validate_size(size, allow_none=False)
     if size_err:
         return {"ok": False, "error": size_err, "errors": [size_err]}
     size = cleaned_size  # type: ignore[assignment]
-    if (rej := _reject_4k_with_reference(size, "image_edit")):
+    if not use_grok_request and (rej := _reject_4k_with_reference(size, "image_edit")):
         return {"ok": False, "error": rej, "errors": [rej]}
     safe_stem = _safe_basename(basename) if basename is not None else None
     if basename is not None and safe_stem is None:
@@ -1465,6 +578,77 @@ async def image_edit(
         return {"ok": False, "error": img_err, "errors": [img_err]}
 
     eff_model, notes = _resolve_model(model, size)
+    if _is_grok_model(eff_model):
+        key = _get_grok_key(api_key)
+        baseurl = _get_grok_baseurl()
+        stem = safe_stem or _default_basename("edit")
+        size_mode = _grok_size_mode()
+        notes.append(
+            "Grok 图生图走 /v1/images/generations + reference_image；"
+            "size 只映射为 resolution/aspect_ratio，实际像素由 Grok/MICU 返回决定。"
+        )
+        if size_mode == "backend":
+            notes.append("Grok 尺寸模式 MICU_GROK_SIZE_MODE=backend：保留后端原始像素。")
+        else:
+            notes.append(
+                f"Grok 保存前会按 MICU_GROK_SIZE_MODE={size_mode} 本地归一化到请求 size={size}。"
+            )
+        if mask_path:
+            notes.append("Grok reference_image 路径当前不支持 mask，已忽略 mask_path。")
+        img_b64 = await asyncio.to_thread(lambda: base64.b64encode(img_bytes).decode())
+        img_data_url = f"data:{img_mime};base64,{img_b64}"
+        status, text = await _call_with_retry(
+            Endpoint(
+                url=f"{baseurl}/v1/images/generations",
+                json_body={
+                    "model": eff_model,
+                    "prompt": prompt,
+                    "n": 1,
+                    "resolution": _grok_resolution(size),
+                    "aspect_ratio": _grok_aspect_ratio(size),
+                    "reference_image": img_data_url,
+                    "response_format": "b64_json",
+                },
+            ),
+            key,
+            retry_pro=True,
+            stream=False,
+            big_size_lock=False,
+            notes_out=notes,
+        )
+        if not (200 <= status < 300):
+            msg = f"HTTP {status}: {_error_detail(text)}"
+            return {
+                "ok": False,
+                "model": eff_model,
+                "size": size,
+                "used_fallback": False,
+                "error": msg,
+                "errors": [msg],
+                "notes": notes,
+            }
+        saved_info, save_err = await _save_first_payload_from_response(
+            text,
+            out_dir,
+            stem,
+            notes,
+            size,
+            normalize_size=size,
+            normalize_mode=size_mode,
+            normalize_label="Grok 图生图",
+        )
+        if save_err:
+            return {"ok": False, "model": eff_model, "size": size, "error": save_err, "errors": [save_err], "notes": notes}
+        return {
+            "ok": True,
+            "model": eff_model,
+            "size": size,
+            "used_fallback": False,
+            "saved": saved_info,
+            "notes": notes,
+        }
+    key = _get_key(api_key)
+    baseurl = _get_baseurl()
     edge = _max_edge(size)
     is_high_res = edge >= HIGH_RES_EDGE
 
@@ -1511,33 +695,6 @@ async def image_edit(
         status, text = await _call_with_retry(
             gen_ep, key, retry_pro=True, stream=False, big_size_lock=True, notes_out=notes,
         )
-        if not (200 <= status < 300) and status in RETRYABLE_STATUS:
-            used_fallback = True
-            notes.append(
-                f"generations + reference_image 主路径 HTTP {status}，已 fallback chat stream"
-                f"（size 可能不生效，实际输出可能回落 ~1.57MP）"
-            )
-            size_directive = (
-                f"Output the full edited image at exactly {size} pixels if supported by this route."
-                if _parse_size(size)
-                else "Output the full edited image, same dimensions as the input if supported by this route."
-            )
-            header = "Edit the attached image as described. " + size_directive + "\n\nInstruction:\n" + prompt
-            chat_ep = Endpoint(
-                url=f"{baseurl}/v1/chat/completions",
-                json_body={
-                    "model": eff_model,
-                    "messages": [{
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": header},
-                            {"type": "image_url", "image_url": {"url": img_data_url}},
-                        ],
-                    }],
-                    "size": size,  # 米醋接受但 chat 路径下可能不生效
-                },
-            )
-            status, text = await _call_with_retry(chat_ep, key, retry_pro=is_pro, stream=True)
     else:
         # 1K 路径：走 edits multipart（含 mask）→ 失败 fallback chat stream
         edits_form: dict[str, Any] = {
@@ -1696,7 +853,11 @@ async def image_batch_edit(
     if len(image_paths) > 20:
         msg = f"image_paths 最多 20 张，收到 {len(image_paths)} 张（防止意外 burn quota）"
         return {"ok": False, "error": msg, "errors": [msg], "total": len(image_paths)}
-    cleaned_size, size_err = _validate_size(size, allow_none=False)
+    use_grok_request = _is_grok_model(model or DEFAULT_MODEL)
+    if use_grok_request:
+        cleaned_size, size_err = _validate_grok_size(size, allow_none=False)
+    else:
+        cleaned_size, size_err = _validate_size(size, allow_none=False)
     if size_err:
         return {"ok": False, "error": size_err, "errors": [size_err], "total": len(image_paths)}
     size = cleaned_size  # type: ignore[assignment]
@@ -1705,6 +866,9 @@ async def image_batch_edit(
         return {"ok": False, "error": dir_err, "errors": [dir_err], "total": len(image_paths)}
 
     eff_model, notes = _resolve_model(model, size)
+    if _is_grok_model(eff_model):
+        msg = "Grok 模型当前不支持 image_batch_edit 批量逐张编辑；请改用 image_edit 单图、image_multi_reference 多图参考，或改用 gpt-image-2 / gpt-image-2-pro。"
+        return {"ok": False, "error": msg, "errors": [msg], "total": len(image_paths)}
     is_pro = "pro" in eff_model.lower()
     edge = _max_edge(size)
     if edge >= HIGH_RES_EDGE:
@@ -1864,11 +1028,15 @@ async def image_multi_reference(
     if len(image_paths) > 10:
         msg = f"参考图最多 10 张，当前 {len(image_paths)} 张。请减少或分批。"
         return {"ok": False, "error": msg, "errors": [msg]}
-    cleaned_size, size_err = _validate_size(size, allow_none=False)
+    use_grok_request = _is_grok_model(model or DEFAULT_MODEL)
+    if use_grok_request:
+        cleaned_size, size_err = _validate_grok_size(size, allow_none=False)
+    else:
+        cleaned_size, size_err = _validate_size(size, allow_none=False)
     if size_err:
         return {"ok": False, "error": size_err, "errors": [size_err]}
     size = cleaned_size  # type: ignore[assignment]
-    if (rej := _reject_4k_with_reference(size, "image_multi_reference")):
+    if not use_grok_request and (rej := _reject_4k_with_reference(size, "image_multi_reference")):
         return {"ok": False, "error": rej, "errors": [rej]}
     safe_stem = _safe_basename(basename) if basename is not None else None
     if basename is not None and safe_stem is None:
@@ -1879,6 +1047,95 @@ async def image_multi_reference(
         return {"ok": False, "error": dir_err, "errors": [dir_err]}
 
     eff_model, notes = _resolve_model(model, size)
+    if _is_grok_model(eff_model):
+        key = _get_grok_key(api_key)
+        baseurl = _get_grok_baseurl()
+        stem = safe_stem or _default_basename("multiref")
+        size_mode = _grok_size_mode()
+        image_urls: list[str] = []
+        total_bytes = 0
+        for idx, p_str in enumerate(image_paths):
+            _ip, raw, mime, err = _validate_image_path(p_str, f"image_paths[{idx}]")
+            if err:
+                return {"ok": False, "error": err, "errors": [err]}
+            total_bytes += len(raw)
+            if total_bytes > MAX_TOTAL_INPUT_BYTES:
+                msg = (
+                    f"参考图累计 {total_bytes/1024/1024:.1f}MB 超过总量上限 "
+                    f"{MAX_TOTAL_INPUT_BYTES/1024/1024:.0f}MB（base64 后会膨胀 33%）。请压缩或减少。"
+                )
+                return {"ok": False, "error": msg, "errors": [msg]}
+            ref_b64 = await asyncio.to_thread(lambda r=raw: base64.b64encode(r).decode())
+            image_urls.append(f"data:{mime};base64,{ref_b64}")
+        notes.append(
+            "Grok 多图参考走 /v1/images/generations + image_urls；"
+            "size 只映射为 resolution/aspect_ratio，实际像素由 Grok/MICU 返回决定。"
+        )
+        if size_mode == "backend":
+            notes.append("Grok 尺寸模式 MICU_GROK_SIZE_MODE=backend：保留后端原始像素。")
+        else:
+            notes.append(
+                f"Grok 保存前会按 MICU_GROK_SIZE_MODE={size_mode} 本地归一化到请求 size={size}。"
+            )
+        full_prompt = (
+            "Reference images are provided. Synthesize their visual elements into ONE single new image. "
+            "Do NOT collage, tile, or montage the references side-by-side unless explicitly asked.\n\n"
+            f"Instruction:\n{prompt}"
+        )
+        status, text = await _call_with_retry(
+            Endpoint(
+                url=f"{baseurl}/v1/images/generations",
+                json_body={
+                    "model": eff_model,
+                    "prompt": full_prompt,
+                    "n": 1,
+                    "resolution": _grok_resolution(size),
+                    "aspect_ratio": _grok_aspect_ratio(size),
+                    "image_urls": image_urls,
+                    "response_format": "b64_json",
+                },
+            ),
+            key,
+            retry_pro=True,
+            stream=False,
+            big_size_lock=False,
+            notes_out=notes,
+        )
+        if not (200 <= status < 300):
+            msg = f"HTTP {status}: {_error_detail(text)}"
+            return {
+                "ok": False,
+                "model": eff_model,
+                "size": size,
+                "n_references": len(image_paths),
+                "used_fallback": False,
+                "error": msg,
+                "errors": [msg],
+                "notes": notes,
+            }
+        saved_info, save_err = await _save_first_payload_from_response(
+            text,
+            out_dir,
+            stem,
+            notes,
+            size,
+            normalize_size=size,
+            normalize_mode=size_mode,
+            normalize_label="Grok 多图参考",
+        )
+        if save_err:
+            return {"ok": False, "model": eff_model, "size": size, "error": save_err, "errors": [save_err], "notes": notes}
+        return {
+            "ok": True,
+            "model": eff_model,
+            "size": size,
+            "used_fallback": False,
+            "n_references": len(image_paths),
+            "saved": saved_info,
+            "notes": notes,
+        }
+    key = _get_key(api_key)
+    baseurl = _get_baseurl()
     is_pro = "pro" in eff_model.lower()
     stem = safe_stem or _default_basename("multiref")
 
@@ -2009,8 +1266,12 @@ def server_info() -> dict[str, Any]:
     """
     return {
         "base_url": DEFAULT_BASEURL,
+        "grok_base_url": GROK_BASEURL,
         "default_model": DEFAULT_MODEL,
+        "grok_default_model": XAI_MODEL,
+        "grok_size_mode": _grok_size_mode(),
         "available_models": [NONPRO_MODEL, PRO_MODEL],
+        "grok_available_models": GROK_AVAILABLE_MODELS,
         "default_save_dir": str(DEFAULT_SAVE_DIR),
         "save_dir_source": _SAVE_DIR_SOURCE,
         "save_dir_priority": "tool 参数 > config.json save_dir > MICU_SAVE_DIR_ROOT > MICU_SAVE_DIR > 默认 (~/Pictures/micu-out)",
@@ -2021,6 +1282,7 @@ def server_info() -> dict[str, Any]:
             "available": list(_PROVIDERS.keys()) if _PROVIDERS else [],
             "usage": "在 tool 调用时传 provider='名称' 即可切换；或修改配置文件的 default_provider",
         },
+        "grok_api_key_configured": bool(GROK_API_KEY),
         "size_rules": {
             "format": "WxH 字符串（如 '1024x1024'）",
             "alignment": f"W 与 H 都必须是 {SIZE_ALIGNMENT} 的整数倍（米醋实测约束，OpenAI 官方要 16）",
@@ -2056,6 +1318,8 @@ def server_info() -> dict[str, Any]:
             "2k_仅pro_严格1_1": sorted(VALID_SIZES_2K),
             "4k_仅pro_严格1_1": sorted(VALID_SIZES_4K),
             "tip": "想拿到精确分辨率请选 2K/4K 档；选 1K 档会被代理统一拉到 1.57MP。",
+            "grok_tip": "Grok 路径按 aspect_ratio + resolution(1k/2k) 映射，不强制 8 倍数，size 仅用于本地路由选择。",
+            "grok_actual_size_tip": "实测 Grok 返回像素不严格等于请求 WxH；以 saved.actual_size 为准。",
         },
         "capability_matrix": {
             "image_generate": {
@@ -2063,38 +1327,32 @@ def server_info() -> dict[str, Any]:
                 "2k_pro": "可用，single 40-60s，N=1 强制；origin 拥塞撞 524 时自动 fallback 到 chat stream（输出 ~1.57MP，notes 里有标记）",
                 "4k_pro": "可用，single 50-80s，N=1 强制；偶尔 524 自动重试",
             },
+            "grok_image_generate": {
+                "1k": f"可用，默认 model={XAI_MODEL}，resolution=1k，按 aspect_ratio 自动选图",
+                "2k": "可用，resolution=2k，按 aspect_ratio 自动选图；实际像素以返回图片为准",
+                "4k": "不支持；Grok 目前只开放 1k / 2k",
+            },
             "image_edit": {
-                "1k": "可用，~10s，edits multipart + 可选 alpha mask",
-                "2k_pro": "可用，generations + reference_image 字段，~50s 真 1:1（不支持 mask）",
-                "4k_pro": "已禁用：origin 处理 4K + 参考图稳定 > 120s 撞 CF Proxy Read Timeout (524)；入口直接拒。请改 2K 或两步法（1K/2K 出图 → image_generate 升 4K）",
+                "1k": "gpt-image-2 可用，~10s，edits multipart + 可选 alpha mask；Grok 模型走 generations + reference_image（无 mask）",
+                "2k_pro": "gpt-image-2 可用，generations + reference_image 字段，~50s 真 1:1（不支持 mask）；Grok 映射到 resolution=2k",
+                "4k_pro": "gpt-image-2 已禁用：origin 处理 4K + 参考图稳定 > 120s 撞 CF；Grok 不拒绝 WxH，但只映射到 resolution=2k",
             },
             "image_batch_edit": {
                 "1k_non_pro": "5 并发",
                 "1k_pro": "串行 + 1.5s gap",
                 ">=2k": "拒绝",
+                "grok": "当前不支持 Grok 批量逐张编辑；请用 image_edit 单图循环或 image_multi_reference。",
             },
             "image_multi_reference": {
-                "1k": "稳定可用，2-10 张参考图融合输出 1 张，~30-100s",
-                "2k_pro": "可用但 origin 间歇 500（米醋 image_urls + ≥2K 状态不稳定），失败自动 fallback 到 chat stream 但 size 会被忽略输出 1.57MP",
-                "4k_pro": "已禁用：origin 处理 4K 多图融合稳定 > 120s 撞 CF 524；入口直接拒。建议两步法：先 1K/2K 出综合图 → image_generate 升 4K",
+                "1k": "gpt-image-2 稳定可用，2-10 张参考图融合输出 1 张；Grok 模型走 generations + image_urls",
+                "2k_pro": "gpt-image-2 可用但 origin 间歇 500，失败自动 fallback；Grok 映射到 resolution=2k",
+                "4k_pro": "gpt-image-2 已禁用：origin 处理 4K 多图融合稳定 > 120s 撞 CF；Grok 不拒绝 WxH，但只映射到 resolution=2k",
             },
         },
         "retry_policy": {
             "retryable_status": list(RETRYABLE_STATUS),
-            "retry_after": (
-                f"HTTP {sorted(RETRY_AFTER_STATUSES)} 若返回 Retry-After，会优先按该值等待；"
-                f"单次最多等待 {MAX_RETRY_AFTER_SECONDS:.0f}s，避免被异常 header 卡死"
-            ),
-            "schedule_1k": (
-                "网络层异常先免费等待 2s 重试 1 次；之后可恢复错误按 "
-                "4s + jitter、8s + jitter 最多再重试 2 次。每次重试会写入 notes"
-            ),
-            "schedule_2k_4k": (
-                "双层锁内：网络层异常先免费等待 2s 重试 1 次；之后可恢复错误最多等待 60s "
-                "重试 1 次。CF 524 fail fast 不重试（origin 已超过 Cloudflare 120s 上限），"
-                "让 caller 尽快走 fallback。锁让整机任意时刻只有一个 ≥2K 请求打到 origin，"
-                "避免多客户端并发 + origin pro 队列堆叠 → CF 524 雪球。锁等待 >2s 时 notes 会提示在排队"
-            ),
+            "schedule_1k": "失败 → 4s + jitter → 重试 → 8s + jitter → 重试（共 3 次尝试）；网络层异常额外免费重试 1 次",
+            "schedule_2k_4k": "双层锁内：可恢复 5xx → 60s → 重试 1 次（共 2 次尝试）；CF 524 fail fast 不重试（origin 持续慢，等也无用）。锁让整机任意时刻只有一个 ≥2K 请求打到 origin，避免多客户端并发 + origin pro 队列堆叠 → CF 524 雪球。锁等待 >2s 时 notes 会提示在排队",
             "trigger": "model 含 'pro' 或 size tier ∈ {2k, 4k}",
             "concurrency_2k_4k": (
                 "双层锁: (1) 进程内 asyncio.Semaphore(1) 同 MCP 进程内并发本地排队; "
@@ -2107,6 +1365,7 @@ def server_info() -> dict[str, Any]:
             "saved_to_disk": "所有生成的图片落盘到 save_dir（默认 cwd/out 或 MICU_SAVE_DIR）",
             "actual_size_field": "返回的 saved[].actual_size 是从 PNG/JPEG header 读出的真实像素，可与请求 size 对比验证",
             "extract_paths": "支持 data[].b64_json / data[].url / chat content markdown 三种响应格式",
+            "grok_extract_paths": "Grok 也支持 data[].b64_json / data[].url，size 由本地映射到 resolution/aspect_ratio",
         },
     }
 
