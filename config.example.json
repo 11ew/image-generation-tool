@@ -9,7 +9,7 @@
     },
     "DGB": {
       "base_url": "https://freeapi.dgbmc.top",
-      "api_key": "sk-q2y94hskkkGBrDh3ge4q3ET9QLq26DuBjx0C9Js7EsR6e8fX",
+      "api_key": "sk-your-dgb-key",
       "model": "gpt-image-2"
     },
     "closeai": {

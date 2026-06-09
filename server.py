@@ -38,7 +38,7 @@ from micu_image_mcp.config import (
     MAX_N, MIN_SIZE_EDGE, MAX_SIZE_EDGE, SIZE_ALIGNMENT,
     MAX_INPUT_FILE_BYTES, MAX_TOTAL_INPUT_BYTES, MAX_RESPONSE_BYTES,
     _SAFE_BASENAME_RE,
-    RETRYABLE_STATUS, RETRY_AFTER_STATUSES, BIG_SIZE_FAIL_FAST_STATUS,
+    RETRYABLE_STATUS, FALLBACK_STATUS, RETRY_AFTER_STATUSES, BIG_SIZE_FAIL_FAST_STATUS,
     MAX_RETRY_AFTER_SECONDS, NETWORK_RETRY_DELAY_SECONDS,
     SMALL_RETRY_DELAYS_SECONDS, BIG_RETRY_DELAY_SECONDS, RETRY_JITTER_SECONDS,
 )
@@ -79,6 +79,7 @@ from micu_image_mcp.http_client import (
 )
 from micu_image_mcp.save import (
     ImageSaveError,
+    _assert_download_url_safe, _ip_is_blocked,
     _normalized_image_bytes_sync, _maybe_normalize_image_bytes,
     _save_validated_bytes, _save_image_b64, _save_image_url,
     _save_first_payload_from_response,
@@ -280,7 +281,7 @@ async def image_generate(
                 "n": n,
                 "resolution": _grok_resolution(size),
                 "aspect_ratio": aspect_ratio,
-                "response_format": "b64_json",
+                "response_format": "url",
             },
         )
         status, text = await _call_with_retry(
@@ -365,7 +366,7 @@ async def image_generate(
             "prompt": prompt,
             "n": 1,
             "size": size,
-            "response_format": "b64_json",
+            "response_format": "url",
         },
     )
 
@@ -388,7 +389,7 @@ async def image_generate(
         )
         # ≥2K 撞 524（origin t2i+pro+2K 路径间歇死）→ chat stream fallback。
         # 代价：chat 路径 size 不生效，输出固定 ~1.57MP；但比空手回好（已透明告知）。
-        if not (200 <= status < 300) and big_size_lock and status in RETRYABLE_STATUS:
+        if not (200 <= status < 300) and big_size_lock and status in FALLBACK_STATUS:
             chat_ep = Endpoint(
                 url=f"{baseurl}/v1/chat/completions",
                 json_body={
@@ -398,7 +399,8 @@ async def image_generate(
                 },
             )
             chat_status, chat_text = await _call_with_retry(
-                chat_ep, key, retry_pro=is_pro, stream=True,
+                chat_ep, key, retry_pro=aggressive_retry, stream=True,
+                big_size_lock=big_size_lock, notes_out=notes,
             )
             if 200 <= chat_status < 300:
                 fb_note = f"generations 主路径 HTTP {status}（origin {size} 路径今晚拥塞）→ fallback chat stream（size 不生效，实际输出 ~1.57MP）"
@@ -484,7 +486,7 @@ async def image_edit(
       - 用户提供 1 张图（路径或刚刚生成的图）且要"改 / 替换 / 加 / 去掉某部分" → 用此 tool。
       - 如果用户没提供图想从零生成 → 改用 image_generate。
       - 如果用户提供了多张图想"批量改"（每张做同样操作）→ 改用 image_batch_edit。
-      - 如果用户用多张图作风格参考想画一张新的 → 用 image_multi_reference（≤1.57MP）。
+      - 如果用户用多张图作风格参考想画一张新的 → 用 image_multi_reference。
 
     [4K 已禁用]
       origin 处理 4K + 参考图稳定 > 120s，撞 CF Proxy Read Timeout (524)。
@@ -492,14 +494,12 @@ async def image_edit(
       或两步法：先 1K/2K image_edit → image_generate(size="3840x2160", 描述同场景) 升 4K。
 
     [路由实现]（实测确定，双路径）
-      - 1K（边长 ≤1536）：走 /v1/images/edits multipart，**支持 alpha mask**。
-        失败 fallback 到 /v1/chat/completions stream。
-      - 2K（边长 1600–2999）：走 /v1/images/generations + 扩展字段 reference_image=data_url。
-        size 真实生效（实测 2048² 真 2048²）。
-        **此路径不支持 mask**（扩展字段不接受 mask）；如需 mask 请降到 1K。
+      - 非 Grok 路径统一走 /v1/images/edits multipart，支持 alpha mask；2K 走 pro + 大图锁，
+        best-effort 真 2K，服务端/网络错误时 fallback 到 /v1/chat/completions stream。
+      - Grok 路径走 /v1/images/generations + reference_image，不支持 mask。
       - 自动锁 pro：max edge ≥1600 → gpt-image-2-pro。
 
-    [MASK 工作原理]（仅 1K 路径）
+    [MASK 工作原理]
       - mask_path 指向一张 PNG，尺寸应与 image_path 一致。
       - mask 中 **alpha=0（透明）** 的像素 = 要修改的区域。
       - alpha=255（不透明）的像素 = 要保持原样。
@@ -508,7 +508,7 @@ async def image_edit(
     Args:
         prompt: 修改指令，越具体越好。例："change the background to deep navy with stars, keep the subject pixel-identical".
         image_path: 输入图的绝对或相对路径。PNG / JPG / WebP 都支持。
-        mask_path: 可选 alpha mask PNG 路径，透明区即编辑区。仅 1K 路径生效；≥2K 时被忽略。
+        mask_path: 可选 alpha mask PNG 路径，透明区即编辑区。非 Grok 路径所有允许尺寸均生效。
         size: 输出 size。
               "1024x1024" "1280x720" "1024x1536" "1536x1024" "720x1280"  ← 1K（被压到 1.57MP，含 mask 支持）
               "1920x1080" "1080x1920"                                    ← 名义 2K 但 ≤2.25MP，会被压到 1.57MP
@@ -525,7 +525,7 @@ async def image_edit(
         ok (bool): 是否成功。
         model (str): 实际用的模型。
         size (str): 请求 size。
-        used_fallback (bool): True 表示主端点失败已切换到 chat/completions（仅 1K 可能触发）。
+        used_fallback (bool): True 表示 edits 主端点失败已切换到 chat/completions。
         saved (dict): { path, size_bytes, actual_size, actual_megapixels }。
         notes (list[str]): 决策与提示。
 
@@ -604,7 +604,7 @@ async def image_edit(
                     "resolution": _grok_resolution(size),
                     "aspect_ratio": _grok_aspect_ratio(size),
                     "reference_image": img_data_url,
-                    "response_format": "b64_json",
+                    "response_format": "url",
                 },
             ),
             key,
@@ -644,9 +644,6 @@ async def image_edit(
             "saved": saved_info,
             "notes": notes,
         }
-    edge = _max_edge(size)
-    is_high_res = edge >= HIGH_RES_EDGE
-
     mask_bytes: bytes | None = None
     if mask_path:
         _mp, mask_raw, _mm, mask_err = _validate_image_path(mask_path, "mask_path")
@@ -661,9 +658,6 @@ async def image_edit(
         if mask_err2:
             return {"ok": False, "error": mask_err2, "errors": [mask_err2]}
         mask_bytes = mask_raw
-        if is_high_res:
-            notes.append("≥2K 路径走 generations + reference_image，不支持 alpha mask；mask 已忽略。")
-            mask_bytes = None
 
     stem = safe_stem or _default_basename("edit")
     is_pro = "pro" in eff_model.lower()
@@ -673,70 +667,57 @@ async def image_edit(
     img_data_url = f"data:{img_mime};base64,{img_b64}"
     used_fallback = False
 
-    if is_high_res:
-        # ≥2K 路径：走 generations + reference_image 扩展字段（实测 size 真实生效）
-        gen_ep = Endpoint(
-            url=f"{baseurl}/v1/images/generations",
-            json_body={
-                "model": eff_model,
-                "prompt": prompt,
-                "n": 1,
-                "size": size,
-                "reference_image": img_data_url,
-                "response_format": "b64_json",
-            },
-        )
-        notes.append(f"≥2K 路径：/v1/images/generations + reference_image（size 真实生效，无 mask 支持）")
+    edits_form: dict[str, Any] = {
+        "model": eff_model,
+        "prompt": prompt,
+        "size": size,
+        "response_format": "url",
+        "image": (img_p.name, img_bytes, img_mime),
+    }
+    if mask_bytes:
+        edits_form["mask"] = ("mask.png", mask_bytes, "image/png")
+    edits_ep = Endpoint(url=f"{baseurl}/v1/images/edits", multipart=edits_form)
+
+    size_directive = (
+        f"Output the full edited image at exactly {size} pixels."
+        if _parse_size(size)
+        else "Output the full edited image, same dimensions as the input."
+    )
+    header = "Edit the attached image as described. " + size_directive + "\n\nInstruction:\n" + prompt
+    chat_content: list[dict] = [
+        {"type": "text", "text": header},
+        {"type": "image_url", "image_url": {"url": img_data_url}},
+    ]
+    if mask_bytes:
+        mask_b64 = await asyncio.to_thread(lambda: base64.b64encode(mask_bytes).decode())
+        mask_data_url = f"data:image/png;base64,{mask_b64}"
+        chat_content.insert(0, {
+            "type": "text",
+            "text": (
+                "You are given two images: the FIRST is the original; the SECOND is the alpha mask "
+                "where transparent (alpha=0) pixels mark the ONLY region to modify. Pixels outside "
+                "the mask region must remain pixel-identical to the original."
+            ),
+        })
+        chat_content.append({"type": "image_url", "image_url": {"url": mask_data_url}})
+    chat_ep = Endpoint(
+        url=f"{baseurl}/v1/chat/completions",
+        json_body={"model": eff_model, "messages": [{"role": "user", "content": chat_content}]},
+    )
+
+    aggressive_retry = is_pro or _size_tier(size) in ("2k", "4k")
+    big_size_lock = _size_tier(size) in ("2k", "4k")
+    status, text = await _call_with_retry(
+        edits_ep, key, retry_pro=aggressive_retry, stream=False,
+        big_size_lock=big_size_lock, notes_out=notes,
+    )
+    if not (200 <= status < 300) and status in FALLBACK_STATUS:
+        used_fallback = True
+        notes.append(f"edits 端点 HTTP {status}，已切到 /v1/chat/completions stream")
         status, text = await _call_with_retry(
-            gen_ep, key, retry_pro=True, stream=False, big_size_lock=True, notes_out=notes,
+            chat_ep, key, retry_pro=aggressive_retry, stream=True,
+            big_size_lock=big_size_lock, notes_out=notes,
         )
-    else:
-        # 1K 路径：走 edits multipart（含 mask）→ 失败 fallback chat stream
-        edits_form: dict[str, Any] = {
-            "model": eff_model,
-            "prompt": prompt,
-            "size": size,
-            "response_format": "b64_json",
-            "image": (img_p.name, img_bytes, img_mime),
-        }
-        if mask_bytes:
-            edits_form["mask"] = ("mask.png", mask_bytes, "image/png")
-        edits_ep = Endpoint(url=f"{baseurl}/v1/images/edits", multipart=edits_form)
-
-        # chat fallback：把图嵌成 data URL
-        size_directive = (
-            f"Output the full edited image at exactly {size} pixels."
-            if _parse_size(size)
-            else "Output the full edited image, same dimensions as the input."
-        )
-        header = "Edit the attached image as described. " + size_directive + "\n\nInstruction:\n" + prompt
-        chat_content: list[dict] = [
-            {"type": "text", "text": header},
-            {"type": "image_url", "image_url": {"url": img_data_url}},
-        ]
-        if mask_bytes:
-            mask_b64 = await asyncio.to_thread(lambda: base64.b64encode(mask_bytes).decode())
-            mask_data_url = f"data:image/png;base64,{mask_b64}"
-            chat_content.insert(0, {
-                "type": "text",
-                "text": (
-                    "You are given two images: the FIRST is the original; the SECOND is the alpha mask "
-                    "where transparent (alpha=0) pixels mark the ONLY region to modify. Pixels outside "
-                    "the mask region must remain pixel-identical to the original."
-                ),
-            })
-            chat_content.append({"type": "image_url", "image_url": {"url": mask_data_url}})
-        chat_ep = Endpoint(
-            url=f"{baseurl}/v1/chat/completions",
-            json_body={"model": eff_model, "messages": [{"role": "user", "content": chat_content}]},
-        )
-
-        status, text = await _call_with_retry(edits_ep, key, retry_pro=is_pro, stream=False)
-        # 只对可恢复错误 fallback；400/401/403/413 等用户/鉴权错误不降级，避免掩盖真因
-        if not (200 <= status < 300) and status in RETRYABLE_STATUS:
-            used_fallback = True
-            notes.append(f"edits 端点 HTTP {status}，已切到 /v1/chat/completions stream")
-            status, text = await _call_with_retry(chat_ep, key, retry_pro=is_pro, stream=True)
 
     if not (200 <= status < 300):
         return {
@@ -868,8 +849,8 @@ async def image_batch_edit(
     edge = _max_edge(size)
     if edge >= HIGH_RES_EDGE:
         msg = (
-            f"图生图代理后端 ≥2K 不稳定（503/524）；批处理只支持 1K（边长 ≤{EDITS_MAX_EDGE}）。"
-            f"请改 size 到 1K，或改用 image_edit 单图（自动 ≥2K 走 generations + reference_image）。"
+            f"批量逐张编辑为控制并发和请求体体积，只支持 1K（边长 ≤{EDITS_MAX_EDGE}）。"
+            f"请改 size 到 1K，或改用 image_edit 单图（≥2K 走 edits + 大图锁）。"
         )
         return {"ok": False, "error": msg, "errors": [msg], "total": len(image_paths)}
 
@@ -957,7 +938,7 @@ async def image_multi_reference(
       想要真 4K 多图融合：两步法 — 此 tool 出 1K/2K 综合图 → image_generate(size="3840x2160") 描述同场景升 4K。
 
     [路由实现]（双路径 + 自动 fallback）
-      - 主路径：/v1/images/generations + image_urls=[...]（扩展字段，size 真实生效）
+      - 主路径：/v1/images/edits multipart + 多个 image[] 字段（参考图会被真正消费）
       - 兜底：/v1/chat/completions + 顶层 image_urls + stream:true SSE（永不撞 CF 524，但 size 不生效输出 ~1.57MP）
       - 自动锁 pro：max edge ≥1600 → gpt-image-2-pro
       - 主路径 5xx/524 失败 → 自动 fallback chat stream，notes 标注降级原因
@@ -965,9 +946,9 @@ async def image_multi_reference(
 
     [LIMITS]（当前真实状态，会变化）
       - image_paths 长度 2-10 张。
-      - **1K 稳定**：主路径 ~30-100s，size=1024² 实际输出 ~1.57MP。
-      - **2K 不稳定**：主路径 generations + image_urls 在后端间歇 HTTP 500"系统繁忙"；
-        触发 fallback 后改走 chat stream，size 字段被忽略，**实际仍输出 ~1.57MP**。
+      - **1K 稳定**：edits 主路径通常输出 ~1.57MP，参考图通过 image[] multipart 传入。
+      - **2K best-effort**：edits 主路径可能真 2K；触发 fallback 后改走 chat stream，
+        size 字段被忽略，**实际仍输出 ~1.57MP**。
       - 单张参考图建议 ≤2MB；总 base64 体积 ≤8MB（代理上限实测约 10MB）。
 
     Args:
@@ -1087,7 +1068,7 @@ async def image_multi_reference(
                     "resolution": _grok_resolution(size),
                     "aspect_ratio": _grok_aspect_ratio(size),
                     "image_urls": image_urls,
-                    "response_format": "b64_json",
+                    "response_format": "url",
                 },
             ),
             key,
@@ -1132,8 +1113,9 @@ async def image_multi_reference(
     is_pro = "pro" in eff_model.lower()
     stem = safe_stem or _default_basename("multiref")
 
-    # 加载所有图：每张大小 + magic 校验，再算总字节
+    # 主路径需要原始文件 multipart，fallback 需要 data URL；同一轮边界校验后同时准备。
     image_urls: list[str] = []
+    reference_files: list[tuple[str, bytes, str]] = []
     total_bytes = 0
     for idx, p_str in enumerate(image_paths):
         ip, raw, mime, err = _validate_image_path(p_str, f"image_paths[{idx}]")
@@ -1146,6 +1128,7 @@ async def image_multi_reference(
                 f"{MAX_TOTAL_INPUT_BYTES/1024/1024:.0f}MB（base64 后会膨胀 33%）。请压缩或减少。"
             )
             return {"ok": False, "error": msg, "errors": [msg]}
+        reference_files.append((ip.name, raw, mime))
         # 大图 base64 编码走 to_thread，避免多图累加时长时间阻塞事件循环
         ref_b64 = await asyncio.to_thread(lambda r=raw: base64.b64encode(r).decode())
         image_urls.append(f"data:{mime};base64,{ref_b64}")
@@ -1155,39 +1138,34 @@ async def image_multi_reference(
     if inflated_mb > 4:
         notes.append(f"参考图体积估 {inflated_mb:.1f}MB，部分 serverless 代理可能拒收（一般 4MB 上限）")
 
-    # 双路径 + fallback：
-    #   主路径：/v1/images/generations + image_urls （可拿真 2K/4K，但间歇 500/524）
-    #   兜底：/v1/chat/completions + 顶层 image_urls + stream （永不撞 CF 524，但 size 不生效，输出固定 ~1.57MP）
     full_prompt = (
         f"Reference images are provided. Synthesize their visual elements (style, palette, "
         f"composition, subjects) into ONE single new image per the instruction below. "
         f"Do NOT collage, tile, or montage the references side-by-side unless explicitly asked.\n\n"
         f"Instruction:\n{prompt}"
     )
-    gen_ep = Endpoint(
-        url=f"{baseurl}/v1/images/generations",
-        json_body={
+    edits_ep = Endpoint(
+        url=f"{baseurl}/v1/images/edits",
+        multipart={
             "model": eff_model,
             "prompt": full_prompt,
-            "n": 1,
             "size": size,
-            "image_urls": image_urls,
-            "response_format": "b64_json",
+            "response_format": "url",
+            "image[]": reference_files,
         },
     )
 
     aggressive_retry = is_pro or _size_tier(size) in ("2k", "4k")
     big_size_lock = _size_tier(size) in ("2k", "4k")
     status, text = await _call_with_retry(
-        gen_ep, key, retry_pro=aggressive_retry, stream=False,
+        edits_ep, key, retry_pro=aggressive_retry, stream=False,
         big_size_lock=big_size_lock, notes_out=notes,
     )
 
     used_fallback = False
     # 只对可恢复的错误 fallback；400/401/403/413 等用户错误直接返回，避免掩盖真因
-    if not (200 <= status < 300) and status in RETRYABLE_STATUS:
-        # generations 失败 → 走 chat stream 兜底
-        notes.append(f"generations 主路径 HTTP {status}（多图 + 高分辨率间歇拒），已 fallback chat stream（size 不生效，输出 ~1.57MP）")
+    if not (200 <= status < 300) and status in FALLBACK_STATUS:
+        notes.append(f"edits 主路径 HTTP {status}（多图参考间歇拒/断流），已 fallback chat stream（size 不生效，输出 ~1.57MP）")
         used_fallback = True
         chat_ep = Endpoint(
             url=f"{baseurl}/v1/chat/completions",
@@ -1198,7 +1176,10 @@ async def image_multi_reference(
                 "size": size,  # 代理接受但 chat 路径下不生效
             },
         )
-        status, text = await _call_with_retry(chat_ep, key, retry_pro=is_pro, stream=True)
+        status, text = await _call_with_retry(
+            chat_ep, key, retry_pro=aggressive_retry, stream=True,
+            big_size_lock=big_size_lock, notes_out=notes,
+        )
 
     if not (200 <= status < 300):
         return {
@@ -1326,8 +1307,8 @@ def server_info() -> dict[str, Any]:
                 "4k": "不支持；Grok 目前只开放 1k / 2k",
             },
             "image_edit": {
-                "1k": "gpt-image-2 可用，~10s，edits multipart + 可选 alpha mask；Grok 模型走 generations + reference_image（无 mask）",
-                "2k_pro": "gpt-image-2 可用，generations + reference_image 字段，~50s 真 1:1（不支持 mask）；Grok 映射到 resolution=2k",
+                "1k": "gpt-image-2 可用，edits multipart + 可选 alpha mask；Grok 模型走 generations + reference_image（无 mask）",
+                "2k_pro": "gpt-image-2 走 edits multipart，best-effort 真 2K，失败时仅 5xx/网络错误 fallback chat stream；Grok 映射到 resolution=2k",
                 "4k_pro": "gpt-image-2 已禁用：origin 处理 4K + 参考图稳定 > 120s 撞 CF；Grok 不拒绝 WxH，但只映射到 resolution=2k",
             },
             "image_batch_edit": {
@@ -1337,8 +1318,8 @@ def server_info() -> dict[str, Any]:
                 "grok": "当前不支持 Grok 批量逐张编辑；请用 image_edit 单图循环或 image_multi_reference。",
             },
             "image_multi_reference": {
-                "1k": "gpt-image-2 稳定可用，2-10 张参考图融合输出 1 张；Grok 模型走 generations + image_urls",
-                "2k_pro": "gpt-image-2 可用但 origin 间歇 500，失败自动 fallback；Grok 映射到 resolution=2k",
+                "1k": "gpt-image-2 走 edits multipart + 多个 image[] 字段，2-10 张参考图融合输出 1 张；Grok 模型走 generations + image_urls",
+                "2k_pro": "gpt-image-2 走 edits multipart + image[]，best-effort 真 2K，失败时仅 5xx/网络错误 fallback；Grok 映射到 resolution=2k",
                 "4k_pro": "gpt-image-2 已禁用：origin 处理 4K 多图融合稳定 > 120s 撞 CF；Grok 不拒绝 WxH，但只映射到 resolution=2k",
             },
         },

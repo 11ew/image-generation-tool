@@ -128,6 +128,9 @@ _TRUST_ENV = (
     or os.environ.get("MICU_USE_SHELL_PROXY", "").strip() in ("1", "true", "yes")
 )
 
+_INPUT_ROOT_ENV = os.environ.get("IMAGE_API_INPUT_ROOT") or os.environ.get("MICU_INPUT_ROOT")
+_INPUT_ROOT = Path(_INPUT_ROOT_ENV).expanduser().resolve() if _INPUT_ROOT_ENV else None
+
 # save_dir 的安全根目录：tool 调用方无论传什么 save_dir，都不能写到此根之外。
 # 优先级：config.json save_dir > IMAGE_API_SAVE_DIR_ROOT > MICU_SAVE_DIR_ROOT > MICU_SAVE_DIR > 默认
 _SAVE_DIR_SOURCE: str  # "config" | "env_root" | "env_dir" | "default"
@@ -210,6 +213,7 @@ _SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9_\-.]+$")
 
 # ---------- retry 策略常量（http_client.py 用，集中放这避免循环依赖）----------
 RETRYABLE_STATUS = (0, 408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 527)
+FALLBACK_STATUS = (0, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 527)
 RETRY_AFTER_STATUSES = {408, 409, 425, 429, 500, 502, 503, 504}
 BIG_SIZE_FAIL_FAST_STATUS = {524}
 MAX_RETRY_AFTER_SECONDS = 120.0
@@ -224,7 +228,7 @@ __all__ = [
     "_tolerant_json_repair", "_load_config", "_resolve_provider",
     "DEFAULT_BASEURL", "API_KEY", "DEFAULT_MODEL",
     "GROK_BASEURL", "GROK_API_KEY", "XAI_MODEL", "GROK_SIZE_MODE",
-    "_TRUST_ENV", "_SAVE_ROOT", "_SAVE_DIR_SOURCE", "DEFAULT_SAVE_DIR",
+    "_TRUST_ENV", "_INPUT_ROOT", "_SAVE_ROOT", "_SAVE_DIR_SOURCE", "DEFAULT_SAVE_DIR",
     "PRO_MODEL", "NONPRO_MODEL",
     "GROK_MODEL_ALIASES", "GROK_AVAILABLE_MODELS",
     "GROK_ASPECT_RATIO_CHOICES", "GROK_SIZE_MODES",
@@ -233,7 +237,7 @@ __all__ = [
     "MAX_N", "MIN_SIZE_EDGE", "MAX_SIZE_EDGE", "SIZE_ALIGNMENT",
     "MAX_INPUT_FILE_BYTES", "MAX_TOTAL_INPUT_BYTES", "MAX_RESPONSE_BYTES",
     "_SAFE_BASENAME_RE",
-    "RETRYABLE_STATUS", "RETRY_AFTER_STATUSES", "BIG_SIZE_FAIL_FAST_STATUS",
+    "RETRYABLE_STATUS", "FALLBACK_STATUS", "RETRY_AFTER_STATUSES", "BIG_SIZE_FAIL_FAST_STATUS",
     "MAX_RETRY_AFTER_SECONDS", "NETWORK_RETRY_DELAY_SECONDS",
     "SMALL_RETRY_DELAYS_SECONDS", "BIG_RETRY_DELAY_SECONDS", "RETRY_JITTER_SECONDS",
 ]

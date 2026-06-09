@@ -16,6 +16,7 @@ import httpx
 from .config import (
     _TRUST_ENV,
     RETRYABLE_STATUS, RETRY_AFTER_STATUSES, BIG_SIZE_FAIL_FAST_STATUS,
+    MAX_RESPONSE_BYTES,
     MAX_RETRY_AFTER_SECONDS,
     NETWORK_RETRY_DELAY_SECONDS,
     SMALL_RETRY_DELAYS_SECONDS,
@@ -25,12 +26,14 @@ from .config import (
 from .extract import _error_detail
 from .locks import _get_big_size_lock, _big_size_file_lock_async
 
+_RESPONSE_TOO_LARGE_STATUS = 413
+
 
 @dataclass
 class Endpoint:
     url: str
     json_body: dict | None = None
-    multipart: dict | None = None  # {field_name: (filename, bytes, mime)}
+    multipart: dict | None = None  # {field: (filename, bytes, mime)} or {field: [(filename, bytes, mime), ...]}
 
 
 # 模块级共享 httpx.AsyncClient：复用 keepalive 连接，减少每次请求的 TLS handshake / DNS。
@@ -61,17 +64,45 @@ async def _call_endpoint(ep: Endpoint, key: str, timeout: float = 600.0) -> tupl
     cx = _get_http_client()
     if ep.multipart is not None:
         files = []
-        data = {}
+        form_fields = {}
         for k, v in ep.multipart.items():
             if isinstance(v, tuple) and len(v) == 3:
                 files.append((k, v))
+            elif isinstance(v, list):
+                for item in v:
+                    files.append((k, item))
             else:
-                data[k] = v
-        r = await cx.post(ep.url, headers=headers, data=data, files=files, timeout=timeout)
+                form_fields[k] = v
+        request_context = cx.stream("POST", ep.url, headers=headers, data=form_fields, files=files, timeout=timeout)
     else:
         headers["Content-Type"] = "application/json"
-        r = await cx.post(ep.url, headers=headers, content=json.dumps(ep.json_body), timeout=timeout)
-    return r.status_code, r.text, {k.lower(): v for k, v in r.headers.items()}
+        request_context = cx.stream("POST", ep.url, headers=headers, content=json.dumps(ep.json_body), timeout=timeout)
+    async with request_context as response:
+        response_headers = {k.lower(): v for k, v in response.headers.items()}
+        content_length = response_headers.get("content-length")
+        if content_length and content_length.isdigit() and int(content_length) > MAX_RESPONSE_BYTES:
+            return _RESPONSE_TOO_LARGE_STATUS, (
+                f"响应 Content-Length={int(content_length)/1024/1024:.1f}MB 超过 "
+                f"{MAX_RESPONSE_BYTES/1024/1024:.0f}MB 上限"
+            ), response_headers
+        body_ok, response_text = await _read_body_capped(response)
+        if not body_ok:
+            return _RESPONSE_TOO_LARGE_STATUS, (
+                f"响应体超过 {MAX_RESPONSE_BYTES/1024/1024:.0f}MB 上限，已中断"
+            ), response_headers
+        return response.status_code, response_text, response_headers
+
+
+async def _read_body_capped(response: httpx.Response) -> tuple[bool, str]:
+    """Read response bytes with an upper bound before decoding to text."""
+    total_bytes = 0
+    chunks: list[bytes] = []
+    async for chunk in response.aiter_bytes():
+        total_bytes += len(chunk)
+        if total_bytes > MAX_RESPONSE_BYTES:
+            return False, ""
+        chunks.append(chunk)
+    return True, b"".join(chunks).decode("utf-8", errors="replace")
 
 
 async def _call_endpoint_stream(ep: Endpoint, key: str, timeout: float = 600.0) -> tuple[int, str, dict[str, str]]:
@@ -91,7 +122,9 @@ async def _call_endpoint_stream(ep: Endpoint, key: str, timeout: float = 600.0) 
         "Content-Type": "application/json",
     }
     full_content = ""
-    full_text_parts: list[str] = []
+    line_count = 0
+    content_bytes = 0
+    truncated = False
     final_status = 0
     last_finish: str | None = None
     cx = _get_http_client()
@@ -101,13 +134,19 @@ async def _call_endpoint_stream(ep: Endpoint, key: str, timeout: float = 600.0) 
             final_status = r.status_code
             response_headers = {k.lower(): v for k, v in r.headers.items()}
             if not (200 <= r.status_code < 300):
-                err_text = (await r.aread()).decode("utf-8", errors="replace")
+                body_ok, err_text = await _read_body_capped(r)
+                if not body_ok:
+                    err_text = f"错误响应体超过 {MAX_RESPONSE_BYTES/1024/1024:.0f}MB 上限，已中断"
                 return r.status_code, err_text, response_headers
             async for raw_line in r.aiter_lines():
                 if not raw_line:
                     continue
                 line = raw_line.strip()
-                full_text_parts.append(line)
+                line_count += 1
+                content_bytes += len(line)
+                if content_bytes > MAX_RESPONSE_BYTES:
+                    truncated = True
+                    break
                 if not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
@@ -135,9 +174,10 @@ async def _call_endpoint_stream(ep: Endpoint, key: str, timeout: float = 600.0) 
     fake_resp = {
         "choices": [{
             "message": {"role": "assistant", "content": full_content},
-            "finish_reason": last_finish or "stop",
+            "finish_reason": last_finish or ("length" if truncated else "stop"),
         }],
-        "_stream_lines": len(full_text_parts),
+        "_stream_lines": line_count,
+        "_truncated": truncated,
     }
     return final_status or 200, json.dumps(fake_resp, ensure_ascii=False), response_headers
 
@@ -290,6 +330,7 @@ __all__ = [
     "Endpoint",
     "_get_http_client",
     "_call_endpoint", "_call_endpoint_stream",
+    "_read_body_capped",
     "_parse_retry_after", "_retry_delay", "_append_retry_note",
     "_call_with_retry",
 ]

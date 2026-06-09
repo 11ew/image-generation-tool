@@ -16,7 +16,7 @@
 | Tool | 说明 |
 |---|---|
 | `image_generate` | 文生图。支持 1K / 2K / 4K；Grok 支持 1K / 2K 路由 |
-| `image_edit` | 单图参考/编辑。image2 走 edits 或 `reference_image`；Grok 走 `reference_image` |
+| `image_edit` | 单图参考/编辑。image2 走 `/v1/images/edits`；Grok 走 `reference_image` |
 | `image_batch_edit` | 多张图逐张同指令处理 |
 | `image_multi_reference` | 2-10 张参考图融合成 1 张新图；Grok 走 `image_urls` |
 | `server_info` | 查看 base URL、模型、size 规则、重试策略、安全约束 |

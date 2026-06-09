@@ -1,0 +1,31 @@
+{
+  "id": "00-bootstrap-guidelines",
+  "name": "00-bootstrap-guidelines",
+  "title": "Bootstrap Trellis Guidelines",
+  "description": "Initialize Trellis metadata, project structure guidance, and maintenance memory for the generic OpenAI-compatible image MCP server.",
+  "status": "completed",
+  "dev_type": "docs",
+  "scope": "trellis",
+  "package": "backend",
+  "priority": "P1",
+  "creator": "codex",
+  "assignee": "project-maintainers",
+  "createdAt": "2026-06-09",
+  "completedAt": "2026-06-09",
+  "branch": "main",
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "AGENTS.md",
+    ".trellis/config.yaml",
+    ".trellis/spec/backend/",
+    ".trellis/workspace/"
+  ],
+  "notes": "Bootstrap task records the initial Trellis setup only. Runtime code was intentionally left untouched because another thread is editing it.",
+  "meta": {}
+}
