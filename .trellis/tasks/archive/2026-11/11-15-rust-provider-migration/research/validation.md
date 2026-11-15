@@ -28,7 +28,7 @@ Windows validation used Rust GNU 1.92.0 and the portable compiler in ignored `ta
 - SHA-256: `6178fc4855cb0be3f8c5864f25ca3ea9cd7bcc2358aaf2fe12894f7bf478007f`.
 - Ready-to-import local JSON: `target/mcp-rust.json`; contains executable/config paths only, no API keys.
 - Provider config is unchanged. After explicit user authorization, cc-switch, Codex and Claude Code now share the stable installed Rust launch configuration; reconnect existing clients to load it.
-- Changes remain uncommitted; no push, publish or task archive was performed.
+- Implementation committed as `a252531bf74b47dd48a4591cb9a0981cda79e8aa`; no push or publication was performed. Task archived after validation.
 
 ## User-directed Python removal
 
