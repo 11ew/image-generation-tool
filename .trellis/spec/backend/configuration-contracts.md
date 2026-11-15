@@ -1,5 +1,7 @@
 # Configuration Contracts
 
+For the primary Rust runtime, also read [Rust Provider Contracts](./rust-provider-contracts.md), including exact aliases, config discovery, profile parsing, and routing modes.
+
 ## Provider Model
 
 This project supports generic OpenAI-compatible image APIs. Preserve this precedence model when changing configuration:
@@ -24,7 +26,7 @@ Do not collapse provider profiles into a single vendor-specific environment mode
 
 ```json
 {
-  "default_provider": "DGB",
+  "default_provider": "oneapi",
   "save_dir": "~/Pictures/micu-out",
   "providers": {
     "oneapi": {
@@ -55,6 +57,6 @@ Legacy variables may be preserved for migration, but avoid introducing new legac
 
 ## Save Roots
 
-Output paths must stay under the configured safe root. Preserve the existing edge-validation pattern: validate requested paths once in `io_safety.py`, then let save code trust the returned path object.
+Output paths must stay under the configured safe root. Preserve the existing edge-validation pattern: resolve requested output directories through `src/fs/sandbox.rs`, then let `OutputStore` trust the resulting directory capability.
 
 Do not add ad hoc path checks in every tool body. If a new path-like input appears, route it through the same edge validation layer.

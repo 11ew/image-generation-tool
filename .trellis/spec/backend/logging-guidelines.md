@@ -2,7 +2,7 @@
 
 ## Current Practice
 
-The MCP server primarily communicates operational detail through returned `notes`, `error`, and `server_info` fields rather than a logging subsystem. Preserve this lightweight model unless a task explicitly introduces structured logging.
+The MCP server communicates caller-visible detail through returned `notes`, `error`, and `server_info` fields. `src/main.rs` initializes tracing on stderr; stdout is reserved for MCP protocol messages.
 
 ## What To Expose
 

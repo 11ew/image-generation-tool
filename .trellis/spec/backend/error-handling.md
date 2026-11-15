@@ -1,29 +1,25 @@
 # Error Handling
 
-## Tool-Level Errors
+## Tool Boundary
 
-MCP tools should return structured error dictionaries instead of raising for ordinary user-facing failures:
+Ordinary input validation failures use `tools::common::validation_error` and return stable JSON:
 
-```python
-{"ok": False, "error": message, "errors": [message]}
+```json
+{"ok": false, "error": "specific message", "errors": ["specific message"]}
 ```
 
-Use this for invalid prompt, invalid size, unsafe basename, unsafe save path, missing image file, unsupported reference count, upstream HTTP failures, and save failures.
+Tool execution propagates `ToolFailure` for failures such as missing credentials or connection selection errors. `src/mcp_server.rs` translates these into MCP tool error content. Startup configuration and path failures propagate through `AppError` and prevent serving an unusable configuration.
 
-Raise only for configuration failures that prevent meaningful operation before a tool can construct its normal response, such as no usable API key in `_resolve_connection`.
+Preserve each established error contract; do not turn every tool failure into a transport error or silently return `ok: false` without an explanation.
 
-## Upstream Errors
+## Upstream Failures
 
-`http_client.py` owns retry and status interpretation. Keep retryable status lists centralized in `config.py`; do not duplicate status tuples inside tools.
+`src/http/client.rs` owns request execution, `src/http/retry.rs` owns retry decisions and delays, and `src/http/response.rs` owns response interpretation. Keep these policies centralized.
 
-When an upstream failure has a fallback path, append a caller-visible `notes` entry explaining the fallback and any size or quality consequence. Do not hide fallback degradation.
+Vendor fallback belongs in `src/providers/image2.rs` under the Micu routing policy. Generic endpoints preserve model IDs. Any fallback should append a caller-visible `notes` entry.
 
-## Validation Errors
+## Validation and Secrets
 
-Validation functions should return normalized values plus a message, or the established tuple shape already used in the module. Keep the message specific enough for the caller to fix the request.
+Validate at configuration, MCP and untrusted I/O boundaries. Internal code consumes normalized values or validated capabilities; do not repeat checks across layers.
 
-Do not silently return `ok: False` without an `error` string. Do not use vague fields like `result` or `data` for errors.
-
-## Secret Handling
-
-Never include API keys, bearer tokens, base64 image payloads, or full response bodies in normal error messages. Short excerpts are acceptable only when they cannot contain secrets or image data.
+Never include API keys, bearer tokens, image payloads or entire provider configuration contents in diagnostics. Use `SecretString`/`SecretArg` for secrets and redact upstream error details before exposing them. Keep messages specific enough to correct the request without exposing credentials.

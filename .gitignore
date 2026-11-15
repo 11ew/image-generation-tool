@@ -39,3 +39,6 @@ out/
 
 # Logs
 *.log
+
+# Rust build output
+/target/

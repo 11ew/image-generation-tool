@@ -31,9 +31,12 @@ Apply the rules from `AGENTS.md` before writing code:
 Run the smallest test set that covers the changed behavior. Typical commands:
 
 ```bash
-python -m pytest tests/unit
-python -m pytest tests/unit/test_size.py tests/unit/test_routing.py
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
 ```
+
+The Windows SMB-share capability test is explicitly ignored by default because it creates an operating-system share and requires elevation. Run it separately on a prepared Windows test host with `cargo test --test sandbox_paths windows_unc_share -- --ignored`; report this platform coverage limit.
 
 Use smoke tests only when credentials, network behavior, or MCP startup is in scope. If tests cannot run because credentials are absent, say that explicitly.
 

@@ -1,0 +1,675 @@
+{
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+    "tools": [
+      {
+        "description": "生成图片并保存到本地。支持 OpenAI-compatible Images API；model、size、quality、output_format 是否可用由服务商决定。省略 size 时从提示词推断，n 为 1-10，大尺寸串行。session_id=new 创建持久编辑会话，后续传返回 ID 延续图片；新主题使用新会话。",
+        "inputSchema": {
+          "properties": {
+            "api_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Api Key",
+              "description": "覆盖本次调用密钥；省略使用服务商配置或环境变量。"
+            },
+            "basename": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Basename"
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Model",
+              "description": "显式模型 ID 优先于服务商配置及环境变量。通用服务商原样传递；Micu 专属路由仅在 Micu 协议下启用。"
+            },
+            "n": {
+              "default": 1,
+              "title": "N",
+              "type": "integer"
+            },
+            "prompt": {
+              "title": "Prompt",
+              "type": "string"
+            },
+            "quality": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Quality",
+              "description": "MCP 接受的完整选项见 schema。2026-10-09 主站 1K 生成/单图编辑：2.5 模型使用 low/auto/省略；medium/high/xhigh/max 返回 HTTP 400。旧 gpt-image-2 的 low/medium/high/auto 均成功。已有会话省略时继承所选版本。"
+            },
+            "output_format": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Output Format",
+              "description": "可选输出格式：png/jpeg/webp；gif 仅 gpt-image-2.6-flare 与 gpt-image-2.6-sunburst。省略时不发送此字段。实际格式以 saved[].format 为准。动图由 prompt 触发：要 GIF 时必须在 prompt 中明确要求动画，只传 gif 可能返回静态图。GIF 尺寸由上游决定，通常约 414×414，不保证遵循 size；帧数、帧间隔和循环同样由上游决定。"
+            },
+            "save_dir": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Save Dir"
+            },
+            "size": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Size",
+              "description": "已有会话省略时继承所选版本；首次生成省略时从 prompt 推断。"
+            },
+            "session_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^(new|edit_[0-9a-f]{32})$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Session ID",
+              "description": "传 new 创建持久图片会话；后续传返回的 session.id，自动使用所选版本图片继续生成。省略时保持单次生成。会话模式仅支持 n=1。"
+            },
+            "parent_revision": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Parent Revision",
+              "description": "已有会话的起始版本；省略使用最新版本。指定旧版本可建立新分支。"
+            },
+            "context": {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "maxProperties": 32,
+              "default": {},
+              "title": "Context",
+              "description": "会话中的有效编辑约束。按键继承和更新：字符串覆盖对应键，null 移除约束；合计最多 8192 字符。本轮 prompt 优先于历史与约束；变更长期要求时同时更新对应键。"
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "选择 config.json 中的服务商；省略使用 default_provider。"
+            },
+            "base_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "覆盖 API 根地址，支持已含 /v1 的地址；HTTP/HTTPS。"
+            }
+          },
+          "required": [
+            "prompt"
+          ],
+          "title": "image_generateArguments",
+          "type": "object"
+        },
+        "name": "image_generate",
+        "outputSchema": {
+          "additionalProperties": true,
+          "title": "image_generateDictOutput",
+          "type": "object"
+        }
+      },
+      {
+        "description": "编辑本地 PNG/JPEG/WebP 图片，可提供 PNG alpha mask。既有会话可省略 image_path，继承所选版本图片、模型、尺寸和 quality；parent_revision 可从旧版本继续。GIF 输出不能作为下一轮输入。",
+        "inputSchema": {
+          "properties": {
+            "api_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Api Key",
+              "description": "覆盖本次调用密钥；省略使用服务商配置或环境变量。"
+            },
+            "basename": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Basename"
+            },
+            "image_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Image Path",
+              "description": "单次编辑或新会话必填；已有会话省略时使用所选版本的输出。显式提供时必须匹配所选版本。"
+            },
+            "mask_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Mask Path"
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Model",
+              "description": "显式模型 ID 优先于服务商配置及环境变量。通用服务商原样传递；Micu 专属路由仅在 Micu 协议下启用。"
+            },
+            "prompt": {
+              "title": "Prompt",
+              "type": "string"
+            },
+            "quality": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Quality",
+              "description": "MCP 接受的完整选项见 schema。2026-10-09 主站 1K 生成/单图编辑：2.5 模型使用 low/auto/省略；medium/high/xhigh/max 返回 HTTP 400。旧 gpt-image-2 的 low/medium/high/auto 均成功。已有会话省略时继承所选版本。"
+            },
+            "output_format": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Output Format",
+              "description": "可选输出格式：png/jpeg/webp；gif 仅 gpt-image-2.6-flare 与 gpt-image-2.6-sunburst。省略时不发送此字段。实际格式以 saved[].format 为准。动图由 prompt 触发：要 GIF 时必须在 prompt 中明确要求动画，只传 gif 可能返回静态图。GIF 尺寸由上游决定，通常约 414×414，不保证遵循 size；帧数、帧间隔和循环同样由上游决定。"
+            },
+            "save_dir": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Save Dir"
+            },
+            "size": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Size",
+              "description": "已有会话省略时继承所选版本；其他调用默认 1024x1024。"
+            },
+            "session_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^(new|edit_[0-9a-f]{32})$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Session ID",
+              "description": "传 new 开始持久编辑会话；后续传返回的 session.id。省略时保持单次编辑。"
+            },
+            "parent_revision": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Parent Revision",
+              "description": "已有会话的起始版本；省略使用最新版本。指定旧版本可建立新分支。"
+            },
+            "context": {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "maxProperties": 32,
+              "default": {},
+              "title": "Context",
+              "description": "会话中的有效编辑约束。按键继承和更新：字符串覆盖对应键，null 移除约束；合计最多 8192 字符。本轮 prompt 优先于历史与约束；变更长期要求时同时更新对应键。"
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "选择 config.json 中的服务商；省略使用 default_provider。"
+            },
+            "base_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "覆盖 API 根地址，支持已含 /v1 的地址；HTTP/HTTPS。"
+            }
+          },
+          "required": [
+            "prompt"
+          ],
+          "title": "image_editArguments",
+          "type": "object"
+        },
+        "name": "image_edit",
+        "outputSchema": {
+          "additionalProperties": true,
+          "title": "image_editDictOutput",
+          "type": "object"
+        }
+      },
+      {
+        "description": "用同一提示词逐张编辑 1-20 张图片。小尺寸最多 5 并发，大尺寸逐张串行。每张返回独立成功或失败状态。",
+        "inputSchema": {
+          "properties": {
+            "api_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Api Key",
+              "description": "覆盖本次调用密钥；省略使用服务商配置或环境变量。"
+            },
+            "image_paths": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Image Paths",
+              "type": "array"
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Model",
+              "description": "显式模型 ID 优先于服务商配置及环境变量。通用服务商原样传递；Micu 专属路由仅在 Micu 协议下启用。"
+            },
+            "prompt": {
+              "title": "Prompt",
+              "type": "string"
+            },
+            "quality": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Quality",
+              "description": "MCP 接受的完整选项见 schema。2026-10-09 主站 1K 生成/单图编辑：2.5 模型使用 low/auto/省略；medium/high/xhigh/max 返回 HTTP 400。旧 gpt-image-2 的 low/medium/high/auto 均成功。已有会话省略时继承所选版本。"
+            },
+            "save_dir": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Save Dir"
+            },
+            "size": {
+              "default": "1024x1024",
+              "title": "Size",
+              "type": "string"
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "选择 config.json 中的服务商；省略使用 default_provider。"
+            },
+            "base_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "覆盖 API 根地址，支持已含 /v1 的地址；HTTP/HTTPS。"
+            }
+          },
+          "required": [
+            "prompt",
+            "image_paths"
+          ],
+          "title": "image_batch_editArguments",
+          "type": "object"
+        },
+        "name": "image_batch_edit",
+        "outputSchema": {
+          "additionalProperties": true,
+          "title": "image_batch_editDictOutput",
+          "type": "object"
+        }
+      },
+      {
+        "description": "上传 2-10 张 PNG/JPEG/WebP 参考图，通过 Images edits 的 image[] 字段合成一张图。输入总量受限制，模型需支持多参考图。",
+        "inputSchema": {
+          "properties": {
+            "api_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Api Key",
+              "description": "覆盖本次调用密钥；省略使用服务商配置或环境变量。"
+            },
+            "basename": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Basename"
+            },
+            "image_paths": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Image Paths",
+              "type": "array"
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Model",
+              "description": "显式模型 ID 优先于服务商配置及环境变量。通用服务商原样传递；Micu 专属路由仅在 Micu 协议下启用。"
+            },
+            "prompt": {
+              "title": "Prompt",
+              "type": "string"
+            },
+            "quality": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Quality",
+              "description": "MCP 接受的完整选项见 schema。2026-10-09 主站 1K 生成/单图编辑：2.5 模型使用 low/auto/省略；medium/high/xhigh/max 返回 HTTP 400。旧 gpt-image-2 的 low/medium/high/auto 均成功。已有会话省略时继承所选版本。"
+            },
+            "save_dir": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Save Dir"
+            },
+            "size": {
+              "default": "1024x1024",
+              "title": "Size",
+              "type": "string"
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "选择 config.json 中的服务商；省略使用 default_provider。"
+            },
+            "base_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "覆盖 API 根地址，支持已含 /v1 的地址；HTTP/HTTPS。"
+            }
+          },
+          "required": [
+            "prompt",
+            "image_paths"
+          ],
+          "title": "image_multi_referenceArguments",
+          "type": "object"
+        },
+        "name": "image_multi_reference",
+        "outputSchema": {
+          "additionalProperties": true,
+          "title": "image_multi_referenceDictOutput",
+          "type": "object"
+        }
+      },
+      {
+        "description": "查看当前服务商、默认模型、保存目录、安全限制和运行时能力；不调用远端模型目录，不返回密钥。",
+        "inputSchema": {
+          "properties": {
+            "provider": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "选择 config.json 中的服务商；省略使用 default_provider。"
+            },
+            "base_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "覆盖 API 根地址，支持已含 /v1 的地址；HTTP/HTTPS。"
+            }
+          },
+          "title": "server_infoArguments",
+          "type": "object"
+        },
+        "name": "server_info",
+        "outputSchema": {
+          "additionalProperties": true,
+          "title": "server_infoDictOutput",
+          "type": "object"
+        }
+      }
+    ]
+  }
+}

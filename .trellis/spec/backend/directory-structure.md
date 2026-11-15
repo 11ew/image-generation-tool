@@ -1,36 +1,27 @@
 # Directory Structure
 
-## Repository Shape
+## Runtime Boundaries
 
-```text
-server.py                 # MCP entry point and public tool definitions
-micu_image_mcp/           # Internal implementation package
-tests/                    # Unit and smoke tests
-install.py                # Client configuration helper
-config.example.json       # Provider-profile example
-.trellis/                 # Workflow, specs, tasks, and workspace memory
-```
+The package and executable are `image-generation-tool`. The Rust library name `micu_image_mcp` preserves upstream import compatibility; it does not imply vendor-specific behavior.
 
-The package directory name is a compatibility artifact. Do not use it as a reason to make new behavior vendor-specific.
+- `src/main.rs` owns CLI commands and STDIO startup.
+- `src/mcp_server.rs` owns MCP dispatch; `src/contracts/` contains embedded tool schemas and capability templates.
+- `src/config/` owns environment normalization, provider profiles, connection selection and startup paths.
+- `src/domain/` owns size, basename and model routing rules.
+- `src/providers/` adapts Images API requests; `src/http/` owns HTTP execution, retries and safe downloads.
+- `src/fs/` owns validated image inputs, output directory capabilities, atomic saves and cross-process locks.
+- `src/tools/` owns tool behavior and persistent editing sessions.
+- `src/installer/` owns client configuration and binary installation; `scripts/install.ps1` and `scripts/install.sh` build the local checkout before installation.
+- `tests/*.rs` and `devtools/` provide offline behavioral verification.
+- `config.example.json` documents generic provider profiles; personal `config.json` remains ignored.
+- `.trellis/` and platform agent directories contain maintenance workflows. Their Python scripts are independent of the product runtime.
 
-## Runtime Module Boundaries
+Only the Rust runtime is maintained in the checkout. Older implementations are recoverable from Git history. See [Rust Provider Contracts](./rust-provider-contracts.md).
 
-- `server.py` owns MCP tool signatures, public docstrings, and response shape.
-- `micu_image_mcp/config.py` owns environment variables, `config.json` loading, provider resolution, and constants.
-- `micu_image_mcp/sizes.py` owns size parsing, validation, tiering, and alignment.
-- `micu_image_mcp/routing.py` owns model choice, endpoint routing decisions, aspect ratio mapping, and prompt size inference.
-- `micu_image_mcp/io_safety.py` owns local path validation, basename validation, image and mask validation, and safe save-root checks.
-- `micu_image_mcp/http_client.py` owns upstream HTTP calls, retry policy, stream handling, and response status interpretation.
-- `micu_image_mcp/extract.py` owns response payload extraction.
-- `micu_image_mcp/save.py` owns image normalization and filesystem writes.
-- `micu_image_mcp/locks.py` owns high-resolution request serialization.
+## Placement and Naming
 
-Keep code near the module that owns the invariant. For example, a new provider resolution rule belongs in `config.py`, while a new high-resolution lock condition belongs near routing or lock policy, not in a detached pass-through module.
+Keep code near the module that owns the invariant. Provider selection belongs in `src/config/`; lock coordination belongs in `src/fs/lock.rs` and request execution, not in a pass-through module.
 
-## Naming
+Names describe the specific value or action. Apply `AGENTS.md`; prefer `provider_profile`, `image_payload`, `retry_status`, `save_root`, `requested_size`, and `effective_model`.
 
-Names must describe the specific value or action. Avoid generic defaults from `AGENTS.md`, especially in shared functions, returned dictionaries, and retry or routing code. Prefer names such as `provider_profile`, `image_payload`, `retry_status`, `save_root`, `requested_size`, and `effective_model`.
-
-## Adding Files
-
-Add a module only when it owns a real concept with multiple related operations or an external dependency boundary. Do not create a catch-all utility module. If the file would mostly forward calls to existing modules, extend the owning module instead.
+Add a module only when it owns a real concept or external dependency boundary. Extend the owning module when a new file would only forward calls.

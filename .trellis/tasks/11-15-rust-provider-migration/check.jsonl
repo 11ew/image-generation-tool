@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "Runtime scope and quality gate"}
+{"file": ".trellis/spec/backend/rust-provider-contracts.md", "reason": "Provider migration contracts and validation boundaries"}
+{"file": ".trellis/spec/backend/configuration-contracts.md", "reason": "Preserve generic configuration precedence"}
+{"file": ".trellis/tasks/11-15-rust-provider-migration/research/upstream-adaptation.md", "reason": "Reviewed upstream baseline and adaptation decisions"}

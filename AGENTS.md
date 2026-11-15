@@ -1,6 +1,6 @@
 # Project Instructions
 
-This repository is `image-generation-tool`, a Python MCP server for OpenAI-compatible image generation APIs. Keep the project generic: provider selection, `base_url` overrides, and `config.json` provider profiles are first-class design concepts. Do not narrow new documentation or code back to one vendor unless a task explicitly targets a vendor-specific adapter.
+This repository is `image-generation-tool`, a Rust MCP server for OpenAI-compatible image generation APIs. Keep the project generic: provider selection, `base_url` overrides, and `config.json` provider profiles are first-class design concepts. Do not narrow new documentation or code back to one vendor unless a task explicitly targets a vendor-specific adapter.
 
 ## Design Rules (strict)
 
@@ -23,4 +23,4 @@ This project is managed by Trellis. The working knowledge you need lives under `
 
 If a Trellis command is available on your platform, prefer it over manual bookkeeping. Codex helpers live in `.agents/skills/` and `.codex/agents/`; Claude helpers live in `.claude/`.
 
-Before modifying runtime files, read `.trellis/spec/backend/index.md`. For this repository, "backend" means the Python MCP server package and its tool boundary, not a database-backed web application.
+Before modifying runtime files, read `.trellis/spec/backend/index.md`. For this repository, "backend" means the Rust MCP server in `src/` and its tool boundary, not a database-backed web application.
