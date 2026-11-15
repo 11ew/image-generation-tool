@@ -55,3 +55,17 @@ Ported the useful runtime and security fixes from upstream while preserving this
 - Python compile check over all `*.py` files passed.
 - `git diff --check` reported only CRLF conversion warnings, no whitespace errors.
 - `python ./.trellis/scripts/get_context.py --mode packages` reports single-repo mode with backend specs.
+
+
+## Session 2: Rust provider migration from upstream v0.6.0
+
+**Date**: 2026-11-15
+**Branch**: `main`
+
+Migrated to the upstream v0.6.0 Rust runtime while preserving generic provider profiles and HTTP/HTTPS endpoint overrides. Config, model routing, installer and tool contracts have fork-specific adaptations; the user subsequently requested removal of the Python runtime, installer and tests, so rollback now uses Git history (bfdc9f1).
+
+Validation: Rust workspace tests passed (187 executions including child probes, one SMB test skipped); strict Clippy and formatting passed; before removal, Python 222 passed. Release build, offline smoke and MCP handshake with all three actual provider profiles passed. No paid API requests were made.
+
+Details: [validation record](../../tasks/archive/2026-11/11-15-rust-provider-migration/research/validation.md).
+
+Implementation committed as `a252531`; task archived on 2026-11-15. At user request, cc-switch plus Codex/Claude Code were synchronized via SQLite and the Rust installer; all three stored launch configurations passed MCP checks and installed doctor passed. Existing client sessions need reconnection. No push or publication was performed. Ignored Python cache cleanup was blocked by automatic approval; product sources were removed.
